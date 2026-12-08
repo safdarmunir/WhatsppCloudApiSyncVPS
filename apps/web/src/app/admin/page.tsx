@@ -9,6 +9,7 @@ import { AdminDashboardClient } from './admin-dashboard-client';
 import { PendingApplicationsSection } from './pending-applications-section';
 import { PaymentReviewSection } from './payment-review-section';
 import { OutboundQuotaSection } from './outbound-quota-section';
+import { PlansCatalogSection } from './plans-catalog-section';
 
 export default async function AdminDashboardPage() {
   const [metricsRes, applicationsRes, workspacesRes, paymentsRes, plans] = await Promise.all([
@@ -29,6 +30,7 @@ export default async function AdminDashboardPage() {
   return (
     <div className="space-y-8">
       <MetricsGrid metrics={metrics} />
+      <PlansCatalogSection plans={plans} />
       <PaymentReviewSection initialSubmissions={payments.submissions} />
       <OutboundQuotaSection
         workspaces={workspaces.workspaces.map((w) => ({
