@@ -1,0 +1,174 @@
+# ===========================================================================
+# CloudVision — Caddy reverse proxy (production TEMPLATE).
+#
+# NOT DEPLOYED. Placeholders only; every real value arrives through the
+# environment (see docker-compose.production.yml's caddy service).
+#
+# Caddy over nginx because certificate management is the fiddly part of this
+# job and Caddy does it automatically: it obtains and renews Let's Encrypt
+# certificates for the domains below, redirects HTTP to HTTPS by default, and
+# needs no cron job or certbot wiring.
+#
+#   HTTPS :443  ->  Caddy  ->  web (loopback :3100)  |  api (loopback :4100)
+#
+# Required environment: CADDY_WEB_DOMAIN, CADDY_API_DOMAIN, CADDY_ACME_EMAIL.
+# ===========================================================================
+
+{
+	# Expiry/problem notices from Let's Encrypt.
+	email {$CADDY_ACME_EMAIL}
+
+	# Caddy announces itself in the Server header by default; suppressing it
+	# removes a free version fingerprint.
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Shared snippets
+# ---------------------------------------------------------------------------
+(security_headers) {
+	header {
+		# HSTS. Only ever served over TLS by this config. Start WITHOUT
+		# `preload`; add it only once you are certain every subdomain is
+		# https-only, because preload is effectively irreversible.
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		# The apps set their own X-Frame-Options / CSP (see
+		# apps/web/next.config.ts and apps/api security-headers middleware);
+		# this layer deliberately does not override them, so there is one
+		# owner per policy.
+		-Server
+	}
+}
+
+(compression) {
+	encode zstd gzip
+}
+
+# ---------------------------------------------------------------------------
+# Web application
+# ---------------------------------------------------------------------------
+{$CADDY_WEB_DOMAIN} {
+	import security_headers
+	import compression
+
+	# The web BFF (/api/backend/*) forwards to the API. Its own route handler
+	# is the authority that refuses to forward to the API's worker-only
+	# /internal namespace (it inspects the fully resolved target URL, which
+	# this matcher cannot see); this edge rule just stops the plain forms
+	# before they reach Next.js. Same matcher semantics as the API block.
+	@backend_internal_routes path_regexp (?i)^/api/backend/internal(/.*)?$
+	respond @backend_internal_routes 404
+
+	# Next.js hashed build assets are immutable — cache them hard. Everything
+	# else is dynamic (every route is SSR) and must not be cached by
+	# intermediaries, since responses depend on the session cookie.
+	@immutable path /_next/static/*
+	header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+	reverse_proxy web:3100 {
+		# The app derives req.ip from X-Forwarded-For (TRUST_PROXY=true) for
+		# per-IP auth throttling, so these must be set by the single trusted
+		# hop in front of it — and must NOT be forwarded from the client.
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+
+		# The web app streams SSR responses; flushing keeps them interactive.
+		flush_interval -1
+
+		# Generous enough for a slow SSR page, short enough that a hung
+		# upstream does not pin a connection indefinitely.
+		transport http {
+			dial_timeout 10s
+			response_header_timeout 60s
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# API
+#
+# Two things here are load-bearing and must not be tightened casually:
+#
+#   1. Meta webhooks POST to /webhooks/meta/whatsapp. Signature verification
+#      is computed over the EXACT raw body, so nothing in this path may
+#      rewrite, re-encode or recompress the request body. Caddy's
+#      reverse_proxy passes it through untouched — that is why there is no
+#      body manipulation here.
+#
+#   2. Embedded Signup calls the API from the browser after a Meta popup
+#      completes. It needs normal CORS behaviour, which the API itself sets
+#      (WEB_ORIGIN, credentials). This layer must not add its own
+#      Access-Control-* headers or the two would conflict.
+# ---------------------------------------------------------------------------
+{$CADDY_API_DOMAIN} {
+	import security_headers
+	import compression
+
+	# Worker-only routes. apps/api's /internal/* controllers are called by
+	# apps/worker directly over the Docker network (http://api:4100) and must
+	# never be reachable from the internet — not even with the correct worker
+	# secret. Bare 404, so the namespace is not advertised.
+	#
+	# path_regexp runs against Caddy's decoded and cleaned request path
+	# (percent-escapes decoded, repeated slashes merged, dot segments
+	# resolved), so /%69nternal, //internal and /x/../internal all match.
+	# (?i) because Express routes case-insensitively: /INTERNAL/... reaches the
+	# same handlers. The segment must end at a slash or the end of the path,
+	# so /internalization is unaffected.
+	# `respond` is ordered before `reverse_proxy` by Caddy's directive order,
+	# so a matched request is never proxied.
+	# Verified against real requests: scripts/verify-caddy-internal-routes.sh
+	@internal_routes path_regexp (?i)^/internal(/.*)?$
+	respond @internal_routes 404
+
+	# Inbound uploads: the inbox accepts images (5 MB) and voice notes
+	# (16 MB), and the multipart envelope adds overhead. 32 MB leaves room
+	# without allowing an arbitrarily large body. The API applies its own,
+	# stricter per-endpoint limits.
+	request_body {
+		max_size 32MB
+	}
+
+	reverse_proxy api:4100 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+
+		# Media downloads stream through the API from Meta's CDN; do not
+		# buffer them.
+		flush_interval -1
+
+		transport http {
+			dial_timeout 10s
+			# Long enough for a media fetch (the API's own Meta timeout is
+			# 60s for media), short enough to release a wedged connection.
+			response_header_timeout 90s
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# NOTES
+#
+# * HTTP -> HTTPS redirect is automatic in Caddy for any site defined with a
+#   hostname; no explicit :80 block is required.
+#
+# * WebSockets: the platform currently uses HTTP polling, not WebSockets, so
+#   no special configuration is needed. Caddy's reverse_proxy upgrades
+#   connections transparently if that changes.
+#
+# * Rate limiting is deliberately NOT done here. The API applies auth
+#   throttling keyed by email + IP (Redis-backed), and doing it in two places
+#   with different keys makes behaviour hard to reason about. If an edge-level
+#   cap is wanted later, the caddy-ratelimit plugin is the usual route.
+#
+# * Before first deploy: point both domains' A/AAAA records at the VPS, then
+#   `docker compose -f docker-compose.production.yml up -d caddy`. Caddy
+#   obtains certificates on first request; check `docker compose logs caddy`
+#   if a certificate does not appear.
+# ---------------------------------------------------------------------------

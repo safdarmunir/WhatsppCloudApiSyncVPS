@@ -1,0 +1,38 @@
+**/node_modules
+**/dist
+**/.next
+**/coverage
+**/*.tsbuildinfo
+.git
+.gitignore
+
+# Environment / secret files — must never enter a Docker build context.
+# Docker Compose injects real environment variables into the container at
+# runtime; no image ever needs a .env file baked in. The broad `.env*`
+# match covers every backup/variant (.env.backup, .env.save, .env.prod, ...)
+# so a stray secret file can never be copied in by `COPY . .`.
+.env
+.env.*
+!.env.example
+
+# Database backups. Encrypted, but they are still a full copy of every
+# tenant's data — never commit them and never bake them into an image.
+backups/
+*.dump
+*.dump.enc
+
+# Other credential/key material.
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+
+docs
+
+# Release archives kept at the repo root. These are build *outputs*, never
+# build *inputs* — without this they are copied into every image by
+# `COPY . .`, which measurably bloats the build context and each image.
+*.zip
+*.tar.gz
+*.tgz

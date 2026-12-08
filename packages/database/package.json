@@ -1,0 +1,40 @@
+{
+  "name": "@cloudvision/database",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate:dev": "prisma migrate dev",
+    "prisma:migrate:deploy": "prisma migrate deploy",
+    "seed:reviewer": "tsx src/seed.ts",
+    "seed:plans": "tsx src/seed-plans.ts",
+    "seed:super-admin": "tsx src/seed-super-admin.ts",
+    "seed:local-whatsapp-test": "tsx src/seed-local-whatsapp-test.ts",
+    "seed:local-automations": "tsx src/seed-local-automations.ts",
+    "seed:local-ai-agent": "tsx src/seed-local-ai-agent.ts",
+    "seed:local-team-inbox": "tsx src/seed-local-team-inbox.ts",
+    "seed:local-analytics": "tsx src/seed-local-analytics.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src"
+  },
+  "dependencies": {
+    "@cloudvision/shared": "*",
+    "@prisma/client": "^5.22.0"
+  },
+  "devDependencies": {
+    "dotenv": "^16.4.7",
+    "prisma": "^5.22.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
+  }
+}

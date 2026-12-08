@@ -1,0 +1,86 @@
+{
+  "name": "@cloudvision/shared",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./tenant": {
+      "types": "./dist/tenant.d.ts",
+      "default": "./dist/tenant.js"
+    },
+    "./messaging": {
+      "types": "./dist/messaging.d.ts",
+      "default": "./dist/messaging.js"
+    },
+    "./campaigns": {
+      "types": "./dist/campaigns.d.ts",
+      "default": "./dist/campaigns.js"
+    },
+    "./groups": {
+      "types": "./dist/groups.d.ts",
+      "default": "./dist/groups.js"
+    },
+    "./whatsapp-connection": {
+      "types": "./dist/whatsapp-connection.d.ts",
+      "default": "./dist/whatsapp-connection.js"
+    },
+    "./roles": {
+      "types": "./dist/roles.d.ts",
+      "default": "./dist/roles.js"
+    },
+    "./permissions": {
+      "types": "./dist/permissions.d.ts",
+      "default": "./dist/permissions.js"
+    },
+    "./platform-role": {
+      "types": "./dist/platform-role.d.ts",
+      "default": "./dist/platform-role.js"
+    },
+    "./schemas": {
+      "types": "./dist/schemas.d.ts",
+      "default": "./dist/schemas.js"
+    },
+    "./billing": {
+      "types": "./dist/billing.d.ts",
+      "default": "./dist/billing.js"
+    },
+    "./ai-agent": {
+      "types": "./dist/ai-agent.d.ts",
+      "default": "./dist/ai-agent.js"
+    },
+    "./automations": {
+      "types": "./dist/automations.d.ts",
+      "default": "./dist/automations.js"
+    },
+    "./team-inbox": {
+      "types": "./dist/team-inbox.d.ts",
+      "default": "./dist/team-inbox.js"
+    },
+    "./team": {
+      "types": "./dist/team.d.ts",
+      "default": "./dist/team.js"
+    },
+    "./analytics": {
+      "types": "./dist/analytics.d.ts",
+      "default": "./dist/analytics.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
+  }
+}

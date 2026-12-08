@@ -1,0 +1,41 @@
+node_modules/
+dist/
+build/
+.next/
+*.tsbuildinfo
+coverage/
+
+# Environment / secret files.
+# Broad `.env*` match so no variant (.env.backup, .env.save, .env.prod,
+# .env.local, .env.1, editor swap copies, ...) can ever be committed by
+# accident. `.env.example` is the single deliberate exception: it is a
+# placeholder-only template and must never contain a real secret.
+.env
+.env.*
+!.env.example
+
+# Database backups. Encrypted, but they are still a full copy of every
+# tenant's data — never commit them and never bake them into an image.
+backups/
+*.dump
+*.dump.enc
+
+# Other credential/key material that must never be committed.
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+*.zip
+*.tar.gz
+npm-debug.log*
+
+.DS_Store
+Thumbs.db
+
+packages/database/prisma/generated/
+
+# Old deployment/archive files
+*.zip
+*.tar.gz
+.bak

@@ -1,0 +1,2320 @@
+// CloudVision WhatsApp Platform — Milestone 1 schema.
+// Tenancy shape follows docs/AUDIT_AND_BUILD_PLAN.md §3.3/§4: every
+// tenant-owned row carries organizationId (+ companyId where applicable) and
+// every foreign key to a tenant-owned parent is composite, so Postgres
+// itself rejects a row that references a parent in another tenant.
+
+generator client {
+  provider      = "prisma-client-js"
+  // "native" covers the Windows/host dev machine; the musl targets cover
+  // the node:22-alpine Docker images (api/worker/migrate).
+  binaryTargets = ["native", "linux-musl", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_DATABASE_URL")
+}
+
+enum MembershipRole {
+  PLATFORM_OWNER
+  ORGANIZATION_OWNER
+  COMPANY_ADMIN
+  MANAGER
+  AGENT
+  VIEWER
+}
+
+enum MembershipStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum PermissionEffect {
+  ALLOW
+  DENY
+}
+
+enum WhatsAppConnectionMethod {
+  MANUAL
+  EMBEDDED_SIGNUP
+}
+
+enum WhatsAppConnectionStatus {
+  NOT_CONNECTED
+  VERIFYING
+  CONNECTED
+  DEGRADED
+  TOKEN_EXPIRED
+  SUBSCRIPTION_FAILED
+  DISCONNECTED
+  ERROR
+}
+
+enum WebhookSubscriptionStatus {
+  PENDING
+  ACTIVE
+  FAILED
+  REVOKED
+}
+
+enum WhatsAppTemplateStatus {
+  /// Created locally, never submitted to Meta yet.
+  DRAFT
+  /// Submission to Meta is in flight (POST /{waba_id}/message_templates).
+  SUBMITTING
+  APPROVED
+  PENDING
+  REJECTED
+  PAUSED
+  DISABLED
+  /// Submission to Meta failed (network/validation) — see statusReason.
+  ERROR
+  UNKNOWN
+}
+
+/// Operational state of a conversation for the team inbox.
+///
+/// OPEN/CLOSED predate the team inbox and are kept so the public /v1 contract
+/// and every stored row stay valid. PENDING and RESOLVED are the new working
+/// states: PENDING is "waiting on the customer", RESOLVED is "done". Archive
+/// is a separate axis (Conversation.archivedAt) and is unaffected.
+enum ConversationStatus {
+  OPEN
+  CLOSED
+  PENDING
+  RESOLVED
+}
+
+enum ConversationPriority {
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum MessageType {
+  TEXT
+  TEMPLATE
+  UNKNOWN
+  /// Media types below are Step 1 data-model prep only — nothing in the
+  /// webhook, Meta media API, or UI writes/reads these yet. Inbound media
+  /// messages still land as UNKNOWN until that follow-up work lands.
+  IMAGE
+  VIDEO
+  AUDIO
+  DOCUMENT
+}
+
+enum MessageStatus {
+  RECEIVED
+  PENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+/// The business origin of an OUTBOUND message — which execution path sent
+/// it. Written once, at creation, by the send path itself; never inferred
+/// from text. Not a content type: a template can be sent by any of these.
+enum MessageSource {
+  /// A signed-in teammate (Inbox reply, new conversation, template send).
+  HUMAN_INBOX
+  AI_AGENT
+  AUTOMATION
+  CAMPAIGN
+  PUBLIC_API
+  /// Sent by the platform itself, e.g. the AI handover courtesy notice.
+  SYSTEM
+  OTHER
+}
+
+enum MetaWebhookEventStatus {
+  RECEIVED
+  /// Atomically claimed by exactly one processor (the inline ingest attempt,
+  /// a Meta retry, or the replay sweep). A lease (see
+  /// MetaWebhookEvent.claimedAt) makes a claim whose holder crashed
+  /// recoverable — see WebhooksService.claimEvent.
+  PROCESSING
+  PROCESSED
+  FAILED
+  /// Retry budget exhausted. Deliberately distinct from FAILED so an
+  /// operator can find events that will never be retried again without
+  /// scanning attempt counters.
+  ABANDONED
+}
+
+/// EMAIL is deprecated — Email campaigns were removed (WhatsApp-only
+/// platform). Kept for type-fidelity with pre-existing Campaign rows only;
+/// no application code path ever creates a new EMAIL campaign again. See
+/// CampaignsService.assertWhatsAppChannel.
+enum CampaignChannel {
+  WHATSAPP
+  EMAIL
+}
+
+enum CampaignStatus {
+  DRAFT
+  SCHEDULED
+  QUEUED
+  RUNNING
+  PAUSED
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+/// Union of both channels' spec'd recipient states in one enum — READ is
+/// WhatsApp-only; OPENED/CLICKED/BOUNCED/UNSUBSCRIBED are deprecated
+/// Email-only values (Email campaigns were removed — see CampaignChannel)
+/// and only ever appear on pre-existing rows. See CampaignDispatchService
+/// and WebhooksService.processStatusUpdate.
+enum CampaignRecipientStatus {
+  QUEUED
+  /// Atomically claimed by exactly one dispatch worker and handed to Meta.
+  /// A lease (see CampaignRecipient.claimedAt) makes an abandoned claim
+  /// recoverable after a worker crash — see CampaignDispatchService.
+  SENDING
+  SENT
+  DELIVERED
+  READ
+  OPENED
+  CLICKED
+  BOUNCED
+  FAILED
+  UNSUBSCRIBED
+}
+
+/// Deprecated — Email campaigns were removed. Kept only for type-fidelity
+/// with the still-existing (but no longer read/written) EmailSender table.
+enum EmailEncryptionMode {
+  NONE
+  SSL
+  STARTTLS
+}
+
+/// Deprecated — Email campaigns were removed. Kept only for type-fidelity
+/// with the still-existing (but no longer read/written) EmailSender table.
+enum EmailSenderStatus {
+  UNVERIFIED
+  VERIFIED
+  ERROR
+}
+
+enum SuppressionReason {
+  UNSUBSCRIBED
+  BOUNCED
+  MANUAL
+}
+
+/// Platform-level authorization, entirely separate from workspace
+/// (MembershipRole) roles — a SUPER_ADMIN can operate /admin without ever
+/// gaining OWNER/ADMIN/AGENT/VIEWER-style access to any tenant's workspace
+/// data. See docs/AUDIT_AND_BUILD_PLAN.md and the Milestone 1 onboarding
+/// build report.
+enum PlatformRole {
+  USER
+  SUPER_ADMIN
+}
+
+/// TRIALING is retained only for pre-existing rows created before the
+/// Milestone 2 admin-approval flow — no code path ever sets it again (the
+/// Milestone 2 migration backfills every pre-existing TRIALING row to
+/// ACTIVE). There is no trial state in the current signup flow: plan
+/// selection always creates a PENDING_APPROVAL subscription, and only a
+/// SUPER_ADMIN approval moves it to ACTIVE. See the Milestone 2
+/// admin-approval build report.
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  SUSPENDED
+  CANCELLED
+  PENDING_APPROVAL
+  REJECTED
+}
+
+/// Onboarding checklist state for a workspace. ACCOUNT_CREATED and
+/// COMPANY_CREATED are both satisfied atomically by the signup transaction
+/// (see AuthService.signup) and are never a resting `currentStep` value —
+/// they exist in the enum for vocabulary/display completeness with the
+/// product spec, but the first real resting state is EMAIL_VERIFICATION.
+/// WHATSAPP_CONNECTION and TEMPLATE_SYNC are retained only for pre-existing
+/// rows created before the Milestone 2 admin-approval flow (backfilled to
+/// COMPLETED by that migration) — WhatsApp connection is no longer part of
+/// onboarding at all (see rule 10 of the Milestone 2 spec: it is optional
+/// and happens after dashboard access is granted). The real sequence today
+/// is EMAIL_VERIFICATION -> PLAN_SELECTION -> PENDING_APPROVAL -> COMPLETED.
+enum OnboardingStep {
+  ACCOUNT_CREATED
+  EMAIL_VERIFICATION
+  COMPANY_CREATED
+  PLAN_SELECTION
+  WHATSAPP_CONNECTION
+  TEMPLATE_SYNC
+  COMPLETED
+  PENDING_APPROVAL
+}
+
+enum AutomationStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+  ARCHIVED
+}
+
+enum AutomationRunStatus {
+  RUNNING
+  WAITING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum AutomationStepStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+  SKIPPED
+}
+
+enum AutomationNodeType {
+  TRIGGER_MESSAGE_RECEIVED
+  CONDITION_MESSAGE_TEXT
+  ACTION_SEND_TEXT
+  ACTION_SEND_TEMPLATE
+  ACTION_DELAY
+  ACTION_WEBHOOK
+  ACTION_AI_AGENT
+}
+
+enum AiAgentStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+}
+
+enum AiProviderName {
+  OPENAI
+  ANTHROPIC
+  GEMINI
+  OLLAMA
+}
+
+enum AiProviderConnectionStatus {
+  NOT_CONFIGURED
+  CONNECTED
+  ERROR
+}
+
+enum KnowledgeSourceType {
+  TEXT
+  FAQ
+  PDF
+}
+
+enum KnowledgeSourceStatus {
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum AiHandoverState {
+  AI
+  HUMAN
+  PAUSED
+}
+
+enum AiGenerationStatus {
+  PENDING
+  REPLIED
+  HANDOVER
+  NO_REPLY
+  FAILED
+  SKIPPED
+}
+
+enum AiTone {
+  PROFESSIONAL
+  FRIENDLY
+  CONCISE
+  CUSTOM
+}
+
+model User {
+  id              String       @id @default(uuid()) @db.Uuid
+  email           String       @unique @db.VarChar(320)
+  passwordHash    String       @map("password_hash") @db.VarChar(200)
+  displayName     String?      @map("display_name") @db.VarChar(160)
+  /// Optional mobile number, E.164 format (e.g. +15551234567) — validated
+  /// at the API layer (see E164_REGEX in packages/shared/src/schemas.ts),
+  /// not by a DB constraint. Introduced for Team Member Management; not
+  /// used for WhatsApp messaging (that's Contact.waId).
+  phone           String?      @map("phone") @db.VarChar(40)
+  /// Platform-level role (USER | SUPER_ADMIN) — see PlatformRole. Existing
+  /// rows default to USER via this column's DB default, applied by the
+  /// migration to every pre-existing user with no manual backfill needed.
+  platformRole    PlatformRole @default(USER) @map("platform_role")
+  /// Null until verified. Set either by the dev-only self-verify endpoint
+  /// (non-production only) or a SUPER_ADMIN's "mark email verified" admin
+  /// action — no email provider exists yet (see onboarding build report).
+  emailVerifiedAt DateTime?    @map("email_verified_at") @db.Timestamptz(6)
+  /// When true, this user is never redirected into the onboarding flow
+  /// regardless of their workspace's OnboardingProgress — set only by the
+  /// reviewer seed, so reviewer@example.com's login is provably unaffected
+  /// by the onboarding system.
+  reviewerBypass  Boolean      @default(false) @map("reviewer_bypass")
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  sessions                            Session[]
+  pushTokens                          PushToken[]
+  organizationMemberships             OrganizationMembership[]
+  companyMemberships                  CompanyMembership[]
+  workspacePreference                 WorkspacePreference?
+  platformAdministrator               PlatformAdministrator?        @relation("PlatformAdministratorUser")
+  platformAdminsCreated               PlatformAdministrator[]       @relation("PlatformAdministratorCreatedBy")
+  organizationsCreated                Organization[]                @relation("OrganizationCreatedBy")
+  companiesCreated                    Company[]                     @relation("CompanyCreatedBy")
+  companiesUpdated                    Company[]                     @relation("CompanyUpdatedBy")
+  orgMembershipsCreated               OrganizationMembership[]      @relation("OrganizationMembershipCreatedBy")
+  orgMembershipsUpdated               OrganizationMembership[]      @relation("OrganizationMembershipUpdatedBy")
+  companyMembershipsCreated           CompanyMembership[]           @relation("CompanyMembershipCreatedBy")
+  companyMembershipsUpdated           CompanyMembership[]           @relation("CompanyMembershipUpdatedBy")
+  whatsappConnectionsCreated          WhatsAppConnection[]          @relation("WhatsAppConnectionCreatedBy")
+  whatsappTemplatesCreated            WhatsAppTemplate[]            @relation("WhatsAppTemplateCreatedBy")
+  auditEvents                         AuditEvent[]                  @relation("AuditActor")
+  messagesCreated                     Message[]                     @relation("MessageCreatedBy")
+  contactsCreated                     Contact[]                     @relation("ContactCreatedBy")
+  conversationsArchived               Conversation[]                @relation("ConversationArchivedBy")
+  conversationsAssigned               Conversation[]                @relation("ConversationAssignedTo")
+  contactTagsCreated                  ContactTag[]                  @relation("ContactTagCreatedBy")
+  contactTagsAssigned                 ContactTagAssignment[]        @relation("ContactTagAssignedBy")
+  internalNotesAuthored               InternalNote[]                @relation("InternalNoteAuthor")
+  savedRepliesCreated                 SavedReply[]                  @relation("SavedReplyCreatedBy")
+  subscriptionsChanged                WorkspaceSubscription[]       @relation("WorkspaceSubscriptionChangedBy")
+  subscriptionsApproved               WorkspaceSubscription[]       @relation("WorkspaceSubscriptionApprovedBy")
+  paymentSubmissionsMade              PaymentSubmission[]           @relation("PaymentSubmissionSubmittedBy")
+  paymentSubmissionsReviewed          PaymentSubmission[]           @relation("PaymentSubmissionReviewedBy")
+  outboundAllowancesGranted           OutboundQuotaAllowance[]      @relation("OutboundQuotaAllowanceGrantedBy")
+  outboundAllowancesRevoked           OutboundQuotaAllowance[]      @relation("OutboundQuotaAllowanceRevokedBy")
+  groupsCreated                       Group[]                       @relation("GroupCreatedBy")
+  contactGroupsAdded                  ContactGroup[]                @relation("ContactGroupAddedBy")
+  campaignsCreated                    Campaign[]                    @relation("CampaignCreatedBy")
+  emailSendersCreated                 EmailSender[]                 @relation("EmailSenderCreatedBy")
+  campaignSettingsUpdated             CampaignSettings[]            @relation("CampaignSettingsUpdatedBy")
+  outboundWebhookSubscriptionsCreated OutboundWebhookSubscription[] @relation("OutboundWebhookSubscriptionCreatedBy")
+  apiKeysCreated                      ApiKey[]                      @relation("ApiKeyCreatedBy")
+  apiKeysRevoked                      ApiKey[]                      @relation("ApiKeyRevokedBy")
+  automationsCreated                  Automation[]                  @relation("AutomationCreatedBy")
+  automationVersionsPublished         AutomationVersion[]           @relation("AutomationVersionPublishedBy")
+  aiAgentsCreated                     AiAgent[]                     @relation("AiAgentCreatedBy")
+  aiProviderConfigsCreated            AiProviderConfig[]            @relation("AiProviderConfigCreatedBy")
+  aiHandoversTaken                    AiConversationState[]         @relation("AiHandoverBy")
+
+  @@map("users")
+}
+
+model Session {
+  id                   String    @id @default(uuid()) @db.Uuid
+  userId               String    @map("user_id") @db.Uuid
+  tokenHash            String    @unique @map("token_hash") @db.Char(64)
+  /// Server-derived current workspace selection. Set only by the
+  /// workspace-select endpoint (which re-validates membership before
+  /// writing) — never accepted directly from request input on any other
+  /// route. See docs/AUDIT_AND_BUILD_PLAN.md §3.4/§6.
+  activeOrganizationId String?   @map("active_organization_id") @db.Uuid
+  activeCompanyId      String?   @map("active_company_id") @db.Uuid
+  userAgent            String?   @map("user_agent") @db.VarChar(300)
+  ipAddress            String?   @map("ip_address") @db.Inet
+  expiresAt            DateTime  @map("expires_at") @db.Timestamptz(6)
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastUsedAt           DateTime  @default(now()) @map("last_used_at") @db.Timestamptz(6)
+  revokedAt            DateTime? @map("revoked_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+/// Platform-wide super-user (support/ops), independent of any single
+/// organization's membership rows — mirrors the reference SaaS project's
+/// PlatformAdministrator model. Effective role resolution treats this as
+/// PLATFORM_OWNER everywhere.
+model PlatformAdministrator {
+  userId      String   @id @map("user_id") @db.Uuid
+  createdById String?  @map("created_by_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user      User  @relation("PlatformAdministratorUser", fields: [userId], references: [id], onDelete: Cascade)
+  createdBy User? @relation("PlatformAdministratorCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@map("platform_administrators")
+}
+
+model Organization {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @db.VarChar(160)
+  slug        String   @unique @db.VarChar(80)
+  createdById String?  @map("created_by_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  createdBy   User?                    @relation("OrganizationCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  companies   Company[]
+  memberships OrganizationMembership[]
+
+  @@map("organizations")
+}
+
+model Company {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  name           String   @db.VarChar(160)
+  slug           String   @db.VarChar(80)
+  /// Collected at public signup — informational only, never a WhatsApp
+  /// Cloud API phone number (that is WhatsAppConnection.displayPhoneNumber).
+  businessPhone  String?  @map("business_phone") @db.VarChar(40)
+  country        String?  @db.VarChar(80)
+  createdById    String?  @map("created_by_id") @db.Uuid
+  updatedById    String?  @map("updated_by_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  /// Set by a Super Admin to hide an inactive / never-subscribed workspace from
+  /// the default admin lists. Reversible (restore clears it); nothing is deleted.
+  archivedAt     DateTime? @map("archived_at") @db.Timestamptz(6)
+
+  organization                 Organization                  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy                    User?                         @relation("CompanyCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedBy                    User?                         @relation("CompanyUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  memberships                  CompanyMembership[]
+  permissionOverrides          CompanyMembershipPermission[]
+  workspaceSelections          WorkspacePreference[]
+  auditEvents                  AuditEvent[]
+  whatsappConnection           WhatsAppConnection?
+  whatsappTemplates            WhatsAppTemplate[]
+  contacts                     Contact[]
+  conversations                Conversation[]
+  messages                     Message[]
+  subscription                 WorkspaceSubscription?
+  onboardingProgress           OnboardingProgress?
+  groups                       Group[]
+  campaigns                    Campaign[]
+  emailSenders                 EmailSender[]
+  campaignSettings             CampaignSettings?
+  suppressionEntries           SuppressionEntry[]
+  outboundWebhookSubscriptions OutboundWebhookSubscription[]
+  outboundWebhookEvents        OutboundWebhookEvent[]
+  outboundWebhookDeliveries    OutboundWebhookDelivery[]
+  apiKeys                      ApiKey[]
+  apiIdempotencyKeys           ApiIdempotencyKey[]
+  apiUsagePeriods              ApiUsagePeriod[]
+  paymentSubmissions           PaymentSubmission[]
+  outboundMessageUsage         OutboundMessageUsagePeriod[]
+  outboundQuotaAllowances      OutboundQuotaAllowance[]
+  automations                  Automation[]
+  automationRuns               AutomationRun[]
+  aiAgent                      AiAgent?
+  aiProviderConfig             AiProviderConfig?
+  knowledgeSources             KnowledgeSource[]
+  aiConversationStates         AiConversationState[]
+  aiGenerations                AiGeneration[]
+  contactTags                  ContactTag[]
+  internalNotes                InternalNote[]
+  savedReplies                 SavedReply[]
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, slug])
+  @@index([organizationId])
+  @@map("companies")
+}
+
+model OrganizationMembership {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  userId         String           @map("user_id") @db.Uuid
+  role           MembershipRole
+  status         MembershipStatus @default(ACTIVE)
+  createdById    String?          @map("created_by_id") @db.Uuid
+  updatedById    String?          @map("updated_by_id") @db.Uuid
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization       Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user               User                @relation(fields: [userId], references: [id], onDelete: Restrict)
+  createdBy          User?               @relation("OrganizationMembershipCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedBy          User?               @relation("OrganizationMembershipUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  companyMemberships CompanyMembership[]
+
+  @@unique([organizationId, userId])
+  @@unique([organizationId, id])
+  @@unique([organizationId, id, userId])
+  @@index([userId, status])
+  @@map("organization_memberships")
+}
+
+model CompanyMembership {
+  id                       String           @id @default(uuid()) @db.Uuid
+  organizationId           String           @map("organization_id") @db.Uuid
+  companyId                String           @map("company_id") @db.Uuid
+  organizationMembershipId String           @map("organization_membership_id") @db.Uuid
+  userId                   String           @map("user_id") @db.Uuid
+  role                     MembershipRole
+  status                   MembershipStatus @default(ACTIVE)
+  createdById              String?          @map("created_by_id") @db.Uuid
+  updatedById              String?          @map("updated_by_id") @db.Uuid
+  createdAt                DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company                Company                       @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  organizationMembership OrganizationMembership        @relation(fields: [organizationId, organizationMembershipId, userId], references: [organizationId, id, userId], onDelete: Cascade)
+  user                   User                          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  createdBy              User?                         @relation("CompanyMembershipCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedBy              User?                         @relation("CompanyMembershipUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+  permissionOverrides    CompanyMembershipPermission[]
+
+  @@unique([organizationId, companyId, userId])
+  @@unique([organizationId, companyId, id])
+  @@index([organizationId, userId, status])
+  @@index([userId, status])
+  @@map("company_memberships")
+}
+
+model CompanyMembershipPermission {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  companyId      String           @map("company_id") @db.Uuid
+  membershipId   String           @map("membership_id") @db.Uuid
+  permission     String           @db.VarChar(120)
+  effect         PermissionEffect
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  company    Company           @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  membership CompanyMembership @relation(fields: [organizationId, companyId, membershipId], references: [organizationId, companyId, id], onDelete: Cascade)
+
+  @@unique([organizationId, companyId, membershipId, permission])
+  @@index([organizationId, companyId])
+  @@map("company_membership_permissions")
+}
+
+/// Last-selected workspace per user, so a returning user's session defaults
+/// to where they left off. Not itself an authorization source — every
+/// selection is re-validated against active membership when set.
+model WorkspacePreference {
+  userId         String   @id @map("user_id") @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  companyId      String   @map("company_id") @db.Uuid
+  selectedAt     DateTime @default(now()) @map("selected_at") @db.Timestamptz(6)
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+
+  @@index([organizationId, companyId])
+  @@map("workspace_preferences")
+}
+
+enum DevicePlatform {
+  IOS
+  ANDROID
+}
+
+/// Foundation only — records which Expo push token belongs to which user's
+/// device, so a future task can wire up actual sending (incoming WhatsApp
+/// message, campaign completed/failed). Nothing in this codebase reads this
+/// table to send a push yet; see apps/mobile's notifications module for the
+/// client-side registration half. User-level, not tenant-scoped, since a
+/// device belongs to a person, not a workspace.
+model PushToken {
+  id            String         @id @default(uuid()) @db.Uuid
+  userId        String         @map("user_id") @db.Uuid
+  expoPushToken String         @unique @map("expo_push_token") @db.VarChar(200)
+  platform      DevicePlatform
+  createdAt     DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastSeenAt    DateTime       @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("push_tokens")
+}
+
+model AuditEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  companyId      String   @map("company_id") @db.Uuid
+  actorUserId    String?  @map("actor_user_id") @db.Uuid
+  action         String   @db.VarChar(120)
+  entityType     String   @map("entity_type") @db.VarChar(120)
+  entityId       String?  @map("entity_id") @db.Uuid
+  ipAddress      String?  @map("ip_address") @db.Inet
+  metadata       Json
+  occurredAt     DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+
+  company Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Restrict)
+  actor   User?   @relation("AuditActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, companyId, occurredAt(sort: Desc)])
+  @@index([organizationId, companyId, entityType, entityId])
+  @@map("audit_events")
+}
+
+/// One connection per company for Milestone 1 (see AUDIT_AND_BUILD_PLAN.md
+/// §6/§4.2 — multiple WABAs/numbers per company is a later-milestone
+/// extension). Supports both MANUAL entry and the future EMBEDDED_SIGNUP
+/// flow through the same shape, so WhatsAppConnectionService never needs a
+/// second model or a separate token-storage system.
+model WhatsAppConnection {
+  id               String                   @id @default(uuid()) @db.Uuid
+  organizationId   String                   @map("organization_id") @db.Uuid
+  companyId        String                   @map("company_id") @db.Uuid
+  connectionMethod WhatsAppConnectionMethod @map("connection_method")
+  status           WhatsAppConnectionStatus @default(NOT_CONNECTED)
+
+  metaBusinessId      String? @map("meta_business_id") @db.VarChar(80)
+  wabaId              String? @map("waba_id") @db.VarChar(80)
+  phoneNumberId       String? @map("phone_number_id") @db.VarChar(80)
+  displayPhoneNumber  String? @map("display_phone_number") @db.VarChar(40)
+  verifiedDisplayName String? @map("verified_display_name") @db.VarChar(200)
+  qualityRating       String? @map("quality_rating") @db.VarChar(40)
+
+  /// AES-256-GCM ciphertext (base64). Never the plaintext token. See
+  /// packages/shared/src/encryption.ts.
+  encryptedAccessToken                 String? @map("encrypted_access_token") @db.Text
+  /// { algorithm, iv, authTag, keyVersion, schemaVersion } — no secret material.
+  accessTokenEncryptionMetadata        Json?   @map("access_token_encryption_metadata")
+  /// Irreversible display hint ("••••••••WXYZ") computed once at write time
+  /// so the API never needs to decrypt the token merely to render it masked.
+  accessTokenMaskedHint                String? @map("access_token_masked_hint") @db.VarChar(20)
+  webhookVerifyTokenEncrypted          String? @map("webhook_verify_token_encrypted") @db.Text
+  webhookVerifyTokenEncryptionMetadata Json?   @map("webhook_verify_token_encryption_metadata")
+  /// The platform-generated 6-digit two-step-verification PIN submitted with
+  /// the WhatsApp Cloud API phone number /register call during Hosted
+  /// Embedded Signup. AES-256-GCM ciphertext (base64), same convention as
+  /// encryptedAccessToken — never the plaintext PIN, never returned by any
+  /// API response. Reused (decrypted, re-submitted) on a retry against the
+  /// same phone number so repeated /register calls stay idempotent instead
+  /// of rotating the PIN on every attempt; null for MANUAL connections and
+  /// for EMBEDDED_SIGNUP connections that predate this column.
+  encryptedRegistrationPin             String? @map("encrypted_registration_pin") @db.Text
+  registrationPinEncryptionMetadata    Json?   @map("registration_pin_encryption_metadata")
+
+  tokenExpiresAt            DateTime?                 @map("token_expires_at") @db.Timestamptz(6)
+  webhookSubscriptionStatus WebhookSubscriptionStatus @default(PENDING) @map("webhook_subscription_status")
+  lastMetaApiSuccessAt      DateTime?                 @map("last_meta_api_success_at") @db.Timestamptz(6)
+  lastWebhookAt             DateTime?                 @map("last_webhook_at") @db.Timestamptz(6)
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company       Company            @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy     User?              @relation("WhatsAppConnectionCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  templates     WhatsAppTemplate[]
+  conversations Conversation[]
+  campaigns     Campaign[]
+
+  @@unique([organizationId, companyId])
+  @@unique([organizationId, companyId, id])
+  /// Meta's phone_number_id is globally unique across the whole WhatsApp
+  /// Business Platform — this is what lets an inbound webhook be routed to
+  /// exactly one tenant (see MetaWebhookEvent / WebhooksService) without
+  /// scanning every connection. Multiple NULLs are fine (a connection with
+  /// no number yet); among non-null values Postgres still enforces
+  /// uniqueness.
+  @@unique([phoneNumberId])
+  @@index([organizationId, companyId, status])
+  @@map("whatsapp_connections")
+}
+
+/// One row per template — either synced from the WABA, or created locally
+/// in CloudVision and submitted to Meta for approval. Uniqueness mirrors
+/// Meta's own constraint (name+language unique per WABA).
+model WhatsAppTemplate {
+  id              String                 @id @default(uuid()) @db.Uuid
+  organizationId  String                 @map("organization_id") @db.Uuid
+  companyId       String                 @map("company_id") @db.Uuid
+  connectionId    String                 @map("connection_id") @db.Uuid
+  metaTemplateId  String?                @map("meta_template_id") @db.VarChar(80)
+  name            String                 @db.VarChar(512)
+  language        String                 @db.VarChar(32)
+  category        String?                @db.VarChar(80)
+  status          WhatsAppTemplateStatus @default(UNKNOWN)
+  /// Raw Meta `components` array (header/body/footer/buttons) — the exact
+  /// shape a send request must reuse to supply parameters correctly.
+  components      Json
+  /// Meta's rejection reason (REJECTED), or a safe summary of why a
+  /// submission attempt failed (ERROR) — never populated with anything
+  /// containing a token/credential. Null for DRAFT and every otherwise-fine
+  /// status.
+  statusReason    String?                @map("status_reason") @db.Text
+  /// Null for rows created by `syncTemplates` (predate this column) and for
+  /// any future sync of a template CloudVision didn't originate.
+  createdByUserId String?                @map("created_by_user_id") @db.Uuid
+  lastSyncedAt    DateTime               @map("last_synced_at") @db.Timestamptz(6)
+  createdAt       DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company    Company            @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  connection WhatsAppConnection @relation(fields: [organizationId, companyId, connectionId], references: [organizationId, companyId, id], onDelete: Cascade)
+  createdBy  User?              @relation("WhatsAppTemplateCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  messages   Message[]
+  campaigns  Campaign[]
+
+  @@unique([organizationId, companyId, id])
+  @@unique([organizationId, companyId, name, language])
+  @@index([organizationId, companyId, status])
+  @@index([organizationId, companyId, connectionId])
+  @@map("whatsapp_templates")
+}
+
+/// A WhatsApp end user, identified by Meta's `wa_id` (phone number digits,
+/// no leading "+"). Scoped per company — the same phone number talking to
+/// two different companies is two different Contact rows. `waId` is
+/// required and is the single source of truth for "this contact has a
+/// valid phone number" — there is no code path that creates a Contact
+/// without one, so WhatsApp campaign eligibility never needs to check it
+/// separately (see GroupsService.getCampaignEligibility).
+model Contact {
+  id                 String    @id @default(uuid()) @db.Uuid
+  organizationId     String    @map("organization_id") @db.Uuid
+  companyId          String    @map("company_id") @db.Uuid
+  waId               String    @map("wa_id") @db.VarChar(32)
+  displayName        String?   @map("display_name") @db.VarChar(200)
+  /// Only ever set when a value both existed and passed format validation
+  /// at write time (manual create or CSV import) — a present value can
+  /// always be trusted for email-campaign eligibility without re-validating.
+  email              String?   @db.VarChar(320)
+  /// Kept as-is when provided (e.g. from a CSV import) — never validated as
+  /// a real reachable image, just stored and displayed.
+  pictureUrl         String?   @map("picture_url") @db.Text
+  companyName        String?   @map("company_name") @db.VarChar(200)
+  city               String?   @db.VarChar(120)
+  /// Freeform labels for segmentation/search — not Meta data, ours alone.
+  /// TRANSITIONAL — superseded by ContactTag/ContactTagAssignment.
+  ///
+  /// This free-text array predates the team inbox and is still part of the
+  /// public /v1 contact contract, so it is kept as-is for backward
+  /// compatibility. The inbox and CRM read and write the relational tags
+  /// only; the two are deliberately NOT synchronised, because a two-way sync
+  /// between a free-text array and managed definitions would have to invent
+  /// answers (what does deleting a definition do to the array?) that belong
+  /// in a product decision, not in a migration. Retire this once the public
+  /// API can move to the relational tags.
+  tags               String[]  @default([])
+  notes              String?   @db.Text
+  /// Null for contacts created from an inbound webhook message.
+  createdByUserId    String?   @map("created_by_user_id") @db.Uuid
+  /// Most recent message in either direction — lets the Contacts list show
+  /// recency without joining Conversation.
+  lastMessageAt      DateTime? @map("last_message_at") @db.Timestamptz(6)
+  /// Most recent OUTBOUND message we sent to this contact.
+  lastContactedAt    DateTime? @map("last_contacted_at") @db.Timestamptz(6)
+  /// Suppression hooks for future unsubscribe handling — nothing sets these
+  /// yet (no unsubscribe flow exists), but campaign-eligibility queries
+  /// already exclude anyone with either set, so wiring a real opt-out later
+  /// needs no further schema change. Never asked for at CSV import time.
+  whatsappOptedOutAt DateTime? @map("whatsapp_opted_out_at") @db.Timestamptz(6)
+  emailOptedOutAt    DateTime? @map("email_opted_out_at") @db.Timestamptz(6)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company            Company             @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy          User?               @relation("ContactCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  conversations      Conversation[]
+  messages           Message[]
+  groups             ContactGroup[]
+  campaignRecipients CampaignRecipient[]
+  suppressionEntries SuppressionEntry[]
+  tagAssignments     ContactTagAssignment[]
+  internalNotes      InternalNote[]
+
+  @@unique([organizationId, companyId, id])
+  @@unique([organizationId, companyId, waId])
+  @@index([organizationId, companyId, displayName])
+  /// Cursor pagination for GET /v1/contacts.
+  @@index([organizationId, companyId, createdAt(sort: Desc), id(sort: Desc)])
+  @@map("contacts")
+}
+
+/// A named segment of contacts within a workspace, created ad hoc during a
+/// CSV import or explicitly from the Contacts page. Purely organizational —
+/// a contact may belong to any number of groups (see ContactGroup), and
+/// group membership is only ever additive (an import never removes a
+/// contact from a group it's already in). Groups are the unit a future
+/// campaign feature targets: eligibility is computed per group + channel at
+/// send time (GroupsService.getCampaignEligibility), never stored.
+model Group {
+  id              String   @id @default(uuid()) @db.Uuid
+  organizationId  String   @map("organization_id") @db.Uuid
+  companyId       String   @map("company_id") @db.Uuid
+  name            String   @db.VarChar(160)
+  description     String?  @db.Text
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company   Company        @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy User?          @relation("GroupCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  members   ContactGroup[]
+  campaigns Campaign[]
+
+  @@unique([organizationId, companyId, id])
+  @@unique([organizationId, companyId, name])
+  @@index([organizationId, companyId])
+  @@map("groups")
+}
+
+/// Many-to-many Contact<->Group membership. `skipDuplicates` upserts from
+/// ContactImportService rely on the unique constraint below to make
+/// re-adding an already-a-member contact a safe no-op.
+model ContactGroup {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  companyId      String   @map("company_id") @db.Uuid
+  contactId      String   @map("contact_id") @db.Uuid
+  groupId        String   @map("group_id") @db.Uuid
+  addedAt        DateTime @default(now()) @map("added_at") @db.Timestamptz(6)
+  addedByUserId  String?  @map("added_by_user_id") @db.Uuid
+
+  contact Contact @relation(fields: [organizationId, companyId, contactId], references: [organizationId, companyId, id], onDelete: Cascade)
+  group   Group   @relation(fields: [organizationId, companyId, groupId], references: [organizationId, companyId, id], onDelete: Cascade)
+  addedBy User?   @relation("ContactGroupAddedBy", fields: [addedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, companyId, contactId, groupId])
+  @@index([organizationId, companyId, groupId])
+  @@index([organizationId, companyId, contactId])
+  @@map("contact_groups")
+}
+
+model Conversation {
+  id               String             @id @default(uuid()) @db.Uuid
+  organizationId   String             @map("organization_id") @db.Uuid
+  companyId        String             @map("company_id") @db.Uuid
+  connectionId     String             @map("connection_id") @db.Uuid
+  contactId        String             @map("contact_id") @db.Uuid
+  status           ConversationStatus @default(OPEN)
+  unreadCount      Int                @default(0) @map("unread_count")
+  /// Timestamp of the most recent INBOUND message — the anchor for the
+  /// WhatsApp 24-hour customer-service window that gates free-form replies.
+  lastInboundAt    DateTime?          @map("last_inbound_at") @db.Timestamptz(6)
+  lastMessageAt    DateTime?          @map("last_message_at") @db.Timestamptz(6)
+  /// Soft-archive: set to hide from the active Inbox without deleting
+  /// anything. New activity (inbound message, outbound send) on an
+  /// archived conversation automatically un-archives it, mirroring the
+  /// "reply un-archives the thread" convention most inboxes use.
+  archivedAt       DateTime?          @map("archived_at") @db.Timestamptz(6)
+  archivedByUserId String?            @map("archived_by_user_id") @db.Uuid
+  /// Owning agent for this conversation — NULL means Unassigned. Set only
+  /// via InboxService.assignConversation/unassignConversation, which
+  /// validates the target user holds an ACTIVE CompanyMembership in this
+  /// same organizationId/companyId before writing (a bare User FK can't
+  /// express that tenant scoping itself — see archivedByUserId for the
+  /// same precedent on this model).
+  assignedToUserId String?            @map("assigned_to_user_id") @db.Uuid
+
+  priority ConversationPriority @default(NORMAL)
+  /// When the team last moved this conversation between OPEN/PENDING/RESOLVED.
+  statusChangedAt DateTime? @map("status_changed_at") @db.Timestamptz(6)
+
+  /// Lightweight response metrics (see InboxService.recordHumanResponse).
+  /// "Human" means a signed-in workspace user — never the AI agent, an
+  /// automation or a campaign. Durations are milliseconds from the inbound
+  /// message that was waiting to the human reply that answered it.
+  lastOutboundAt       DateTime? @map("last_outbound_at") @db.Timestamptz(6)
+  lastHumanOutboundAt  DateTime? @map("last_human_outbound_at") @db.Timestamptz(6)
+  firstHumanResponseMs Int?      @map("first_human_response_ms")
+  lastHumanResponseMs  Int?      @map("last_human_response_ms")
+
+  createdAt        DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company    Company              @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  connection WhatsAppConnection   @relation(fields: [organizationId, companyId, connectionId], references: [organizationId, companyId, id], onDelete: Restrict)
+  contact    Contact              @relation(fields: [organizationId, companyId, contactId], references: [organizationId, companyId, id], onDelete: Restrict)
+  archivedBy User?                @relation("ConversationArchivedBy", fields: [archivedByUserId], references: [id], onDelete: SetNull)
+  assignedTo User?                @relation("ConversationAssignedTo", fields: [assignedToUserId], references: [id], onDelete: SetNull)
+  messages      Message[]
+  aiState       AiConversationState?
+  internalNotes InternalNote[]
+
+  @@unique([organizationId, companyId, contactId])
+  @@unique([organizationId, companyId, id])
+  @@index([organizationId, companyId, lastMessageAt(sort: Desc)])
+  @@index([organizationId, companyId, archivedAt])
+  @@index([organizationId, companyId, assignedToUserId])
+  /// The team inbox's default view: active conversations of one status,
+  /// newest activity first.
+  @@index([organizationId, companyId, archivedAt, status, lastMessageAt(sort: Desc)])
+  @@index([organizationId, companyId, archivedAt, priority, lastMessageAt(sort: Desc)])
+  @@index([organizationId, companyId, archivedAt, unreadCount])
+  /// Cursor pagination for GET /v1/conversations.
+  @@index([organizationId, companyId, createdAt(sort: Desc), id(sort: Desc)])
+  @@map("conversations")
+}
+
+model Message {
+  id               String           @id @default(uuid()) @db.Uuid
+  organizationId   String           @map("organization_id") @db.Uuid
+  companyId        String           @map("company_id") @db.Uuid
+  conversationId   String           @map("conversation_id") @db.Uuid
+  contactId        String           @map("contact_id") @db.Uuid
+  templateId       String?          @map("template_id") @db.Uuid
+  createdByUserId  String?          @map("created_by_user_id") @db.Uuid
+  direction        MessageDirection
+  type             MessageType
+  status           MessageStatus
+  /// Outbound origin (see MessageSource). Null for inbound messages and for
+  /// every outbound row created before this column existed — history is
+  /// deliberately not backfilled; analytics falls back to relationship-based
+  /// attribution for those rows.
+  source           MessageSource?
+  /// Meta's wamid — unique per tenant once assigned. Null until Meta
+  /// responds to an outbound send.
+  metaMessageId    String?          @map("meta_message_id") @db.VarChar(160)
+  /// Caller-supplied idempotency key for outbound sends — a retried
+  /// browser/API request resolves to the original result instead of a
+  /// duplicate send.
+  clientRequestId  String?          @map("client_request_id") @db.Uuid
+  body             String?          @db.Text
+  /// Meta's media id (returned by the Media API) for IMAGE/VIDEO/AUDIO/
+  /// DOCUMENT messages — not a URL (Meta media ids expire and must be
+  /// re-fetched). Null for TEXT/TEMPLATE/UNKNOWN. Step 1 data-model prep
+  /// only — nothing writes this yet.
+  mediaId          String?          @map("media_id") @db.VarChar(128)
+  /// MIME type as reported by Meta (e.g. "image/jpeg"). Null unless a media
+  /// message. Step 1 data-model prep only — nothing writes this yet.
+  mimeType         String?          @map("mime_type") @db.VarChar(120)
+  /// Original filename — primarily populated for DOCUMENT messages. Step 1
+  /// data-model prep only — nothing writes this yet.
+  filename         String?          @db.VarChar(255)
+  /// User-supplied caption accompanying a media message. Step 1 data-model
+  /// prep only — nothing writes this yet.
+  caption          String?          @db.Text
+  safeErrorMessage String?          @map("safe_error_message") @db.VarChar(300)
+  sentAt           DateTime?        @map("sent_at") @db.Timestamptz(6)
+  deliveredAt      DateTime?        @map("delivered_at") @db.Timestamptz(6)
+  readAt           DateTime?        @map("read_at") @db.Timestamptz(6)
+  failedAt         DateTime?        @map("failed_at") @db.Timestamptz(6)
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company      Company           @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  conversation Conversation      @relation(fields: [organizationId, companyId, conversationId], references: [organizationId, companyId, id], onDelete: Cascade)
+  contact      Contact           @relation(fields: [organizationId, companyId, contactId], references: [organizationId, companyId, id], onDelete: Restrict)
+  template     WhatsAppTemplate? @relation(fields: [organizationId, companyId, templateId], references: [organizationId, companyId, id], onDelete: Restrict)
+  createdBy    User?             @relation("MessageCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, companyId, metaMessageId])
+  @@unique([organizationId, companyId, clientRequestId])
+  @@index([organizationId, companyId, conversationId, createdAt(sort: Desc)])
+  @@index([organizationId, companyId, status])
+  /// Analytics: every report filters one workspace's messages by date.
+  @@index([organizationId, companyId, createdAt])
+  @@map("messages")
+}
+
+/// Durable, digest-keyed webhook inbox. The signature-verified raw payload
+/// is committed here — and only here — before the HTTP response is sent,
+/// so a retry from Meta (or a crash mid-processing) can never silently
+/// lose or duplicate an event. `organizationId`/`companyId` are filled in
+/// once the phone_number_id in the payload resolves to a connection;
+/// `eventDigest` (sha256 of the raw body) is the dedup key that makes a
+/// re-delivered payload a safe no-op regardless of tenant resolution.
+model MetaWebhookEvent {
+  id                String                 @id @default(uuid()) @db.Uuid
+  eventDigest       String                 @unique @map("event_digest") @db.Char(64)
+  metaPhoneNumberId String?                @map("meta_phone_number_id") @db.VarChar(80)
+  organizationId    String?                @map("organization_id") @db.Uuid
+  companyId         String?                @map("company_id") @db.Uuid
+  status            MetaWebhookEventStatus @default(RECEIVED)
+  payload           Json
+  safeErrorMessage  String?                @map("safe_error_message") @db.VarChar(300)
+  receivedAt        DateTime               @default(now()) @map("received_at") @db.Timestamptz(6)
+  processedAt       DateTime?              @map("processed_at") @db.Timestamptz(6)
+
+  /// How many times this event has been claimed for processing (the inline
+  /// attempt at ingest counts as the first). Incremented at claim time, not
+  /// on completion, so an attempt whose process crashed still consumes
+  /// budget. Bounds replay so a permanently-broken payload cannot retry
+  /// forever.
+  attemptCount  Int       @default(0) @map("attempt_count")
+  /// When the replay worker may next pick this event up. Null means "not
+  /// scheduled" — RECEIVED/PROCESSING (recovered by age/lease instead),
+  /// PROCESSED, or ABANDONED after exhausting the retry budget.
+  nextAttemptAt DateTime? @map("next_attempt_at") @db.Timestamptz(6)
+  lastAttemptAt DateTime? @map("last_attempt_at") @db.Timestamptz(6)
+  /// When this row was claimed into PROCESSING. Doubles as the lease clock:
+  /// a PROCESSING claim older than the lease is considered abandoned (its
+  /// holder crashed) and may be re-claimed. Null whenever not PROCESSING.
+  claimedAt     DateTime? @map("claimed_at") @db.Timestamptz(6)
+  /// Identifies the exact claim that owns this row. Every terminal write is
+  /// conditioned on it, so a processor whose lease expired and was
+  /// re-claimed can never overwrite the new owner's result.
+  claimToken    String?   @map("claim_token") @db.Uuid
+
+  /// Also drives the sweep's stale-RECEIVED branch.
+  @@index([status, receivedAt])
+  /// Drives the replay sweep: FAILED events whose backoff has elapsed.
+  @@index([status, nextAttemptAt])
+  @@index([organizationId, companyId, receivedAt(sort: Desc)])
+  @@map("meta_webhook_events")
+}
+
+/// Every price in the catalog was originally USD; PKR is being introduced
+/// per-plan (see the pricing-update build report) rather than platform-wide,
+/// so a plan's currency travels with its price instead of being assumed.
+enum Currency {
+  USD
+  PKR
+}
+
+/// Which of a Plan's two prices a payment covers. Mirrors the
+/// `billingCycle` the plan-selection schema already accepts.
+enum BillingCycle {
+  MONTHLY
+  YEARLY
+}
+
+/// Database-backed billing plan catalog. No payment gateway in this
+/// milestone — `monthlyPrice`/`yearlyPrice` are display-only figures shown
+/// on /pricing and the plan-selection step. Selecting a plan always creates
+/// a PENDING_APPROVAL WorkspaceSubscription — there is no trial state (see
+/// PlansService and the Milestone 2 admin-approval build report).
+model Plan {
+  id                           String   @id @default(uuid()) @db.Uuid
+  name                         String   @db.VarChar(120)
+  /// Stable machine identifier ("starter", "professional", ...) — what the
+  /// API and frontend key off of, never the display name.
+  code                         String   @unique @db.VarChar(60)
+  description                  String?  @db.Text
+  monthlyPrice                 Decimal  @map("monthly_price") @db.Decimal(10, 2)
+  yearlyPrice                  Decimal  @map("yearly_price") @db.Decimal(10, 2)
+  /// Defaults to USD so every pre-existing row (including Enterprise, which
+  /// is staying USD) keeps its correct currency with no manual backfill.
+  currency                     Currency @default(USD) @map("currency")
+  teamMemberLimit              Int      @map("team_member_limit")
+  whatsappNumberLimit          Int      @map("whatsapp_number_limit")
+  contactLimit                 Int      @map("contact_limit")
+  monthlyOutboundMessageLimit  Int      @map("monthly_outbound_message_limit")
+  /// Re-purposed for the Campaigns milestone as "max campaigns total" for a
+  /// workspace — the name already matched, so no rename. Checked in
+  /// CampaignsService.createDraft.
+  campaignLimit                Int      @map("campaign_limit")
+  automationLimit              Int      @map("automation_limit")
+  /// AI Agent. Default-deny like apiAccessEnabled/webhooksEnabled: available
+  /// only when the plan enables it AND the workspace subscription is in good
+  /// standing (see plan-entitlements.ts).
+  aiAgentEnabled               Boolean  @default(false) @map("ai_agent_enabled")
+  maxRecipientsPerCampaign     Int      @map("max_recipients_per_campaign")
+  monthlyWhatsappCampaignSends Int      @map("monthly_whatsapp_campaign_sends")
+  /// Public /v1 API access (API keys). Entitlements are default-deny: a
+  /// feature is available only when the plan enables it AND the workspace
+  /// subscription is in good standing (see plan-entitlements.ts).
+  apiAccessEnabled             Boolean  @default(false) @map("api_access_enabled")
+  /// Public API requests per calendar month (UTC) per workspace.
+  monthlyApiRequestLimit       Int      @default(0) @map("monthly_api_request_limit")
+  /// Outbound tenant webhooks (Step 5).
+  webhooksEnabled              Boolean  @default(false) @map("webhooks_enabled")
+  /// Max configured (non-deleted) outbound webhook subscriptions per workspace.
+  webhookSubscriptionLimit     Int      @default(0) @map("webhook_subscription_limit")
+  /// Deprecated — Email campaigns were removed; no longer read or written
+  /// by any application code. Left in place (not dropped) since it's a
+  /// NOT NULL column with existing data across every plan row.
+  monthlyEmailCampaignSends    Int      @map("monthly_email_campaign_sends")
+  /// Deprecated — see monthlyEmailCampaignSends.
+  maxEmailSenders              Int      @map("max_email_senders")
+  isActive                     Boolean  @default(true) @map("is_active")
+  sortOrder                    Int      @default(0) @map("sort_order")
+  createdAt                    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  subscriptions      WorkspaceSubscription[]
+  paymentSubmissions PaymentSubmission[]
+
+  @@index([isActive, sortOrder])
+  @@map("plans")
+}
+
+/// One subscription record per workspace (Company). Selecting a plan
+/// (self-service) always upserts status=PENDING_APPROVAL — there is no
+/// trial state. Only a SUPER_ADMIN approve/reject action (see AdminService)
+/// moves it to ACTIVE or REJECTED; only a SUPER_ADMIN can change plan or
+/// suspend/reactivate afterward. This upserts rather than creating a
+/// history table — Milestone 1/2 have no billing events to reconcile
+/// against.
+model WorkspaceSubscription {
+  id               String             @id @default(uuid()) @db.Uuid
+  organizationId   String             @map("organization_id") @db.Uuid
+  companyId        String             @map("company_id") @db.Uuid
+  planId           String             @map("plan_id") @db.Uuid
+  status           SubscriptionStatus @default(PENDING_APPROVAL)
+  activatedAt      DateTime?          @map("activated_at") @db.Timestamptz(6)
+  suspendedAt      DateTime?          @map("suspended_at") @db.Timestamptz(6)
+  cancelledAt      DateTime?          @map("cancelled_at") @db.Timestamptz(6)
+  /// Set only by AdminService.approveWorkspace — who and when a SUPER_ADMIN
+  /// approved this application.
+  approvedAt       DateTime?          @map("approved_at") @db.Timestamptz(6)
+  approvedByUserId String?            @map("approved_by_user_id") @db.Uuid
+  /// Set only by AdminService.rejectWorkspace — customer-visible reason
+  /// shown on their approval-status page. Cleared on a later approval or a
+  /// resubmitted plan selection.
+  rejectionReason  String?            @map("rejection_reason") @db.Text
+  rejectedAt       DateTime?          @map("rejected_at") @db.Timestamptz(6)
+  /// Who last changed the plan/status — a self-service plan selection, or a
+  /// SUPER_ADMIN admin action. Null for the earliest, pre-onboarding-system
+  /// backfilled rows (if any).
+  changedByUserId  String?            @map("changed_by_user_id") @db.Uuid
+  createdAt        DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company    Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  plan       Plan    @relation(fields: [planId], references: [id], onDelete: Restrict)
+  changedBy  User?   @relation("WorkspaceSubscriptionChangedBy", fields: [changedByUserId], references: [id], onDelete: SetNull)
+  approvedBy User?   @relation("WorkspaceSubscriptionApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, companyId])
+  @@index([planId])
+  @@index([status])
+  @@map("workspace_subscriptions")
+}
+
+/// One bulk-send job, WhatsApp or Email, always targeting exactly one Group
+/// (see the list page's "selected group" column). Channel-specific fields
+/// stay null until their wizard step is reached — a draft is always
+/// creatable with nothing but a name+channel+group, even with no
+/// WhatsAppConnection/EmailSender configured yet (see CampaignsService).
+model Campaign {
+  id             String          @id @default(uuid()) @db.Uuid
+  organizationId String          @map("organization_id") @db.Uuid
+  companyId      String          @map("company_id") @db.Uuid
+  channel        CampaignChannel
+  name           String          @db.VarChar(200)
+  status         CampaignStatus  @default(DRAFT)
+  groupId        String          @map("group_id") @db.Uuid
+
+  // --- WhatsApp-only fields ---
+  connectionId    String? @map("connection_id") @db.Uuid
+  templateId      String? @map("template_id") @db.Uuid
+  /// Only meaningful when the selected template's header format is
+  /// IMAGE/VIDEO/DOCUMENT — one media URL for the whole campaign (Meta
+  /// template header media is not per-recipient).
+  headerMediaUrl  String? @map("header_media_url") @db.Text
+  /// Per-component contact-field -> template-variable mapping — see
+  /// campaign-message-builder.ts#resolveWhatsAppVariables.
+  variableMapping Json?   @map("variable_mapping")
+  testPhoneNumber String? @map("test_phone_number") @db.VarChar(32)
+
+  // --- Email-only fields (deprecated — Email campaigns were removed; kept
+  // read-only so a pre-existing EMAIL campaign's detail page still works,
+  // never written again — see CampaignsService.assertWhatsAppChannel) ---
+  emailSenderId      String? @map("email_sender_id") @db.Uuid
+  fromName           String? @map("from_name") @db.VarChar(200)
+  fromEmail          String? @map("from_email") @db.VarChar(320)
+  replyTo            String? @map("reply_to") @db.VarChar(320)
+  subject            String? @db.VarChar(300)
+  previewText        String? @map("preview_text") @db.VarChar(300)
+  /// Raw HTML (or plain text) body — see the "no rich-text editor" scope
+  /// decision in the Campaigns build plan. {name}/{email}/{phone}/{company}/
+  /// {unsubscribe_url} placeholders resolved per-recipient at send time.
+  htmlContent        String? @map("html_content") @db.Text
+  testRecipientEmail String? @map("test_recipient_email") @db.VarChar(320)
+
+  // --- Shared ---
+  /// Falls back to CampaignSettings.defaultWhatsappSendRatePerMinute /
+  /// emailRatePerMinute when null.
+  sendRatePerMinute  Int?      @map("send_rate_per_minute")
+  scheduledAt        DateTime? @map("scheduled_at") @db.Timestamptz(6)
+  /// Snapshotted at the Preview step and again right before send — see
+  /// CampaignAudienceService, reused unchanged for both.
+  totalRecipients    Int       @default(0) @map("total_recipients")
+  eligibleRecipients Int       @default(0) @map("eligible_recipients")
+  createdByUserId    String?   @map("created_by_user_id") @db.Uuid
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  startedAt          DateTime? @map("started_at") @db.Timestamptz(6)
+  completedAt        DateTime? @map("completed_at") @db.Timestamptz(6)
+  pausedAt           DateTime? @map("paused_at") @db.Timestamptz(6)
+  cancelledAt        DateTime? @map("cancelled_at") @db.Timestamptz(6)
+
+  /// Fencing token for the dispatch tick chain. Every action that (re)starts
+  /// dispatch — send, resume, retry-failed, recovery sweep — mints a fresh
+  /// value. A queued tick job carries the generation it was created under and
+  /// no-ops if it no longer matches, which is what makes pause→resume,
+  /// unschedule→reschedule and retry-while-running structurally incapable of
+  /// running two chains at once. Null means "no chain should be running".
+  dispatchRunId           String?   @map("dispatch_run_id") @db.Uuid
+  /// Liveness heartbeat for the running chain — written at the start of every
+  /// tick. The recovery sweeper uses it to find campaigns whose chain died
+  /// (worker crash, lost delayed job) without reviving paused/cancelled ones.
+  lastTickAt              DateTime? @map("last_tick_at") @db.Timestamptz(6)
+  /// Set when the BullMQ tick for the current dispatchRunId could not be
+  /// created (Redis unavailable, enqueue rejected). The campaign keeps its
+  /// status — the user's intent is durable here, not in Redis — and this
+  /// marker makes the missing tick visible and lets the recovery sweeper
+  /// re-enqueue it on its next pass. Cleared when a tick for the run is
+  /// enqueued successfully or starts running.
+  dispatchEnqueueFailedAt DateTime? @map("dispatch_enqueue_failed_at") @db.Timestamptz(6)
+
+  company     Company             @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  group       Group               @relation(fields: [organizationId, companyId, groupId], references: [organizationId, companyId, id], onDelete: Restrict)
+  connection  WhatsAppConnection? @relation(fields: [organizationId, companyId, connectionId], references: [organizationId, companyId, id], onDelete: Restrict)
+  template    WhatsAppTemplate?   @relation(fields: [organizationId, companyId, templateId], references: [organizationId, companyId, id], onDelete: Restrict)
+  emailSender EmailSender?        @relation(fields: [organizationId, companyId, emailSenderId], references: [organizationId, companyId, id], onDelete: Restrict)
+  createdBy   User?               @relation("CampaignCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  recipients  CampaignRecipient[]
+
+  @@unique([organizationId, companyId, id])
+  @@index([organizationId, companyId, status])
+  @@index([organizationId, companyId, channel])
+  /// Drives the recovery sweeper's "which live campaigns have gone quiet?"
+  /// scan, which is deliberately cross-tenant (it is a platform job, not a
+  /// user request) and therefore cannot lead with organizationId.
+  @@index([status, lastTickAt])
+  @@map("campaigns")
+}
+
+/// One row per contact targeted by a campaign, materialized at send time
+/// from the same filter CampaignAudienceService used for the Preview step.
+/// The row's own `id` doubles as the unsubscribe/open/click tracking token
+/// (an unguessable UUID is already a capability token — no separate column
+/// needed, same idea as Session.tokenHash).
+model CampaignRecipient {
+  id             String                  @id @default(uuid()) @db.Uuid
+  organizationId String                  @map("organization_id") @db.Uuid
+  companyId      String                  @map("company_id") @db.Uuid
+  campaignId     String                  @map("campaign_id") @db.Uuid
+  contactId      String                  @map("contact_id") @db.Uuid
+  status         CampaignRecipientStatus @default(QUEUED)
+  /// waId or email, snapshotted at enqueue time so a later Contact edit
+  /// never changes this campaign's historical record.
+  destination    String                  @db.VarChar(320)
+  /// WhatsApp only — Meta's wamid, the join key WebhooksService uses to
+  /// mirror delivery status onto this row.
+  metaMessageId  String?                 @map("meta_message_id") @db.VarChar(160)
+  failureReason  String?                 @map("failure_reason") @db.VarChar(300)
+  queuedAt       DateTime                @default(now()) @map("queued_at") @db.Timestamptz(6)
+  sentAt         DateTime?               @map("sent_at") @db.Timestamptz(6)
+  deliveredAt    DateTime?               @map("delivered_at") @db.Timestamptz(6)
+  readAt         DateTime?               @map("read_at") @db.Timestamptz(6)
+  openedAt       DateTime?               @map("opened_at") @db.Timestamptz(6)
+  clickedAt      DateTime?               @map("clicked_at") @db.Timestamptz(6)
+  bouncedAt      DateTime?               @map("bounced_at") @db.Timestamptz(6)
+  failedAt       DateTime?               @map("failed_at") @db.Timestamptz(6)
+  unsubscribedAt DateTime?               @map("unsubscribed_at") @db.Timestamptz(6)
+
+  /// When this row was atomically claimed into SENDING. Doubles as the lease
+  /// clock: a claim older than the lease window is considered abandoned (the
+  /// worker holding it crashed) and may be re-claimed. Null whenever the row
+  /// is not claimed.
+  claimedAt    DateTime? @map("claimed_at") @db.Timestamptz(6)
+  /// Identifies the exact claim attempt that owns this row. Every terminal
+  /// write is conditioned on it, so a worker whose lease already expired and
+  /// was re-claimed by someone else can never overwrite the new owner's
+  /// result.
+  claimToken   String?   @map("claim_token") @db.Uuid
+  /// Number of times this recipient has been claimed for sending. Bounds
+  /// re-claim after a crash so an ambiguous row (Meta may or may not have
+  /// accepted the send) is eventually failed for review instead of being
+  /// re-sent forever. See CampaignDispatchService.MAX_SEND_ATTEMPTS.
+  attemptCount Int       @default(0) @map("attempt_count")
+
+  campaign Campaign @relation(fields: [organizationId, companyId, campaignId], references: [organizationId, companyId, id], onDelete: Cascade)
+  contact  Contact  @relation(fields: [organizationId, companyId, contactId], references: [organizationId, companyId, id], onDelete: Restrict)
+
+  @@unique([organizationId, companyId, campaignId, contactId])
+  @@index([organizationId, companyId, campaignId, status])
+  @@index([organizationId, companyId, metaMessageId])
+  /// Supports the claim query's expired-lease branch (status=SENDING ordered
+  /// by claimedAt) without scanning the whole campaign.
+  @@index([organizationId, companyId, campaignId, status, claimedAt], map: "campaign_recipients_claim_lease_idx")
+  @@map("campaign_recipients")
+}
+
+/// A configured SMTP sending identity for Email campaigns. Plural per
+/// workspace (unlike the singular WhatsAppConnection) — "max email senders"
+/// is a plan-limited count, not a 0/1 toggle. Credentials encrypted with the
+/// exact same CredentialEncryptionProvider pattern as
+/// WhatsAppConnection.encryptedAccessToken.
+///
+/// Deprecated — Email campaigns were removed (WhatsApp-only platform). This
+/// model and its rows are intentionally NOT dropped (no data-loss risk), but
+/// EmailSendersController/Service no longer exist — nothing reads or writes
+/// this table anymore.
+model EmailSender {
+  id                             String              @id @default(uuid()) @db.Uuid
+  organizationId                 String              @map("organization_id") @db.Uuid
+  companyId                      String              @map("company_id") @db.Uuid
+  fromName                       String              @map("from_name") @db.VarChar(200)
+  fromEmail                      String              @map("from_email") @db.VarChar(320)
+  replyTo                        String?             @map("reply_to") @db.VarChar(320)
+  smtpHost                       String              @map("smtp_host") @db.VarChar(255)
+  smtpPort                       Int                 @map("smtp_port")
+  smtpUsername                   String              @map("smtp_username") @db.VarChar(255)
+  /// AES-256-GCM ciphertext (base64) — never the plaintext password. See
+  /// packages/shared/src/encryption.ts.
+  encryptedSmtpPassword          String?             @map("encrypted_smtp_password") @db.Text
+  smtpPasswordEncryptionMetadata Json?               @map("smtp_password_encryption_metadata")
+  encryptionMode                 EmailEncryptionMode @default(STARTTLS) @map("encryption_mode")
+  status                         EmailSenderStatus   @default(UNVERIFIED)
+  lastTestedAt                   DateTime?           @map("last_tested_at") @db.Timestamptz(6)
+  lastTestError                  String?             @map("last_test_error") @db.VarChar(300)
+  createdByUserId                String?             @map("created_by_user_id") @db.Uuid
+  createdAt                      DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                      DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company   Company    @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy User?      @relation("EmailSenderCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  campaigns Campaign[]
+
+  @@unique([organizationId, companyId, id])
+  @@index([organizationId, companyId])
+  @@map("email_senders")
+}
+
+/// One row per workspace (singleton, upsert pattern like OnboardingProgress)
+/// holding every Campaign Settings page field.
+model CampaignSettings {
+  id             String @id @default(uuid()) @db.Uuid
+  organizationId String @map("organization_id") @db.Uuid
+  companyId      String @map("company_id") @db.Uuid
+
+  // WhatsApp Settings
+  defaultConnectionId              String? @map("default_connection_id") @db.Uuid
+  defaultTestPhoneNumber           String? @map("default_test_phone_number") @db.VarChar(32)
+  defaultWhatsappSendRatePerMinute Int     @default(60) @map("default_whatsapp_send_rate_per_minute")
+  retryFailedMessages              Boolean @default(false) @map("retry_failed_messages")
+  maxRetryAttempts                 Int     @default(3) @map("max_retry_attempts")
+
+  // Email Settings — deprecated, Email campaigns were removed. Left in
+  // place (not dropped) but no longer read or written by CampaignSettingsService.
+  defaultEmailSenderId String? @map("default_email_sender_id") @db.Uuid
+  emailRatePerMinute   Int     @default(100) @map("email_rate_per_minute")
+
+  // Sending Limits
+  /// Workspace-configurable ceiling — the *effective* cap at send time is
+  /// min(this, Plan.maxRecipientsPerCampaign); the plan always wins.
+  maxRecipientsPerCampaign Int? @map("max_recipients_per_campaign")
+  dailySendLimit           Int? @map("daily_send_limit")
+  monthlySendLimit         Int? @map("monthly_send_limit")
+
+  // Defaults
+  defaultGroupId              String? @map("default_group_id") @db.Uuid
+  defaultScheduleTimezone     String  @default("UTC") @map("default_schedule_timezone") @db.VarChar(80)
+  defaultCampaignNamingFormat String? @map("default_campaign_naming_format") @db.VarChar(200)
+
+  updatedByUserId String?  @map("updated_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company   Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  updatedBy User?   @relation("CampaignSettingsUpdatedBy", fields: [updatedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, companyId])
+  @@map("campaign_settings")
+}
+
+/// A contact's opt-out from one channel. Creating a row also sets
+/// Contact.whatsappOptedOutAt/emailOptedOutAt in the same transaction, so
+/// GroupsService.getCampaignEligibility (unchanged) automatically reflects
+/// it — see EmailTrackingController and the Campaigns build plan.
+model SuppressionEntry {
+  id             String            @id @default(uuid()) @db.Uuid
+  organizationId String            @map("organization_id") @db.Uuid
+  companyId      String            @map("company_id") @db.Uuid
+  contactId      String            @map("contact_id") @db.Uuid
+  channel        CampaignChannel
+  reason         SuppressionReason
+  /// e.g. the campaignId whose send triggered this (an unsubscribe click, a
+  /// bounce) — informational only, no FK (the campaign may later be
+  /// deleted/archived without invalidating the suppression).
+  source         String?           @db.VarChar(120)
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  company Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  contact Contact @relation(fields: [organizationId, companyId, contactId], references: [organizationId, companyId, id], onDelete: Cascade)
+
+  @@unique([organizationId, companyId, contactId, channel])
+  @@map("suppression_entries")
+}
+
+/// Server-authoritative onboarding checklist state for a workspace.
+/// `currentStep` is always derived from real underlying facts (email
+/// verified, subscription status) via OnboardingService.recomputeStep —
+/// never set directly from client input, which is what makes step-skipping
+/// impossible from the frontend or a hand-crafted API call (see the
+/// Milestone 1/2 onboarding build reports). WhatsApp connection is
+/// deliberately not one of those facts (see rule 10 of the Milestone 2
+/// spec) — it is optional and happens after dashboard access is granted.
+model OnboardingProgress {
+  id             String         @id @default(uuid()) @db.Uuid
+  organizationId String         @map("organization_id") @db.Uuid
+  companyId      String         @map("company_id") @db.Uuid
+  currentStep    OnboardingStep @default(EMAIL_VERIFICATION) @map("current_step")
+  completedAt    DateTime?      @map("completed_at") @db.Timestamptz(6)
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([organizationId, companyId])
+  @@map("onboarding_progress")
+}
+
+/// Lifecycle of one outbound webhook delivery (one event to one
+/// subscription). PENDING and RETRYING are claimable once due; PROCESSING is
+/// a leased claim; DELIVERED, FAILED and CANCELLED are terminal until a
+/// tenant retries the delivery.
+enum OutboundWebhookDeliveryStatus {
+  PENDING
+  /// Claimed by exactly one attempt. OutboundWebhookDelivery.claimedAt is the
+  /// lease clock, so a claim whose holder crashed is recoverable.
+  PROCESSING
+  /// A retryable failure; nextAttemptAt says when it becomes claimable again.
+  RETRYING
+  DELIVERED
+  /// Permanent failure (non-retryable response, blocked destination) or the
+  /// retry budget was exhausted.
+  FAILED
+  /// Never attempted because the subscription was disabled or deleted first.
+  CANCELLED
+}
+
+/// A tenant's outbound webhook endpoint (e.g. an n8n Webhook node). Owned by
+/// a company, like every other messaging row. The signing secret is stored
+/// only as AES-256-GCM ciphertext bound to this row (see
+/// packages/shared/src/encryption.ts) and is shown to the user exactly once,
+/// on create or rotate.
+model OutboundWebhookSubscription {
+  id                       String    @id @db.Uuid
+  organizationId           String    @map("organization_id") @db.Uuid
+  companyId                String    @map("company_id") @db.Uuid
+  url                      String    @db.VarChar(2048)
+  description              String?   @db.VarChar(200)
+  /// AES-256-GCM ciphertext (base64) of the signing secret. Never plaintext.
+  secretEncrypted          String    @map("secret_encrypted") @db.Text
+  /// { algorithm, iv, authTag, keyVersion, schemaVersion } — no secret material.
+  secretEncryptionMetadata Json      @map("secret_encryption_metadata")
+  isActive                 Boolean   @default(true) @map("is_active")
+  /// Event type strings, e.g. "message.received". Only these create deliveries.
+  subscribedEvents         String[]  @map("subscribed_events")
+  secretRotatedAt          DateTime? @map("secret_rotated_at") @db.Timestamptz(6)
+  /// Soft delete: a deleted subscription receives nothing and is hidden from
+  /// the API, but its delivery history is kept.
+  deletedAt                DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdByUserId          String?   @map("created_by_user_id") @db.Uuid
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company    Company                   @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy  User?                     @relation("OutboundWebhookSubscriptionCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  deliveries OutboundWebhookDelivery[]
+
+  @@unique([organizationId, companyId, id])
+  @@index([organizationId, companyId, isActive])
+  @@map("outbound_webhook_subscriptions")
+}
+
+/// One domain event for one company. `body` is the exact JSON envelope sent
+/// to every subscriber, serialized once at creation so every attempt and
+/// retry sends byte-identical content under the same event id.
+model OutboundWebhookEvent {
+  id             String   @id @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  companyId      String   @map("company_id") @db.Uuid
+  eventType      String   @map("event_type") @db.VarChar(80)
+  /// Makes emission idempotent, e.g. "message.delivered:<messageId>". A Meta
+  /// retry, a replayed webhook or a racing status update resolves to the
+  /// existing event instead of creating a second one.
+  idempotencyKey String   @map("idempotency_key") @db.VarChar(200)
+  body           String   @db.Text
+  createdAt      DateTime @map("created_at") @db.Timestamptz(6)
+
+  company    Company                   @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  deliveries OutboundWebhookDelivery[]
+
+  @@unique([organizationId, companyId, id])
+  @@unique([organizationId, companyId, idempotencyKey])
+  @@index([organizationId, companyId, createdAt(sort: Desc)])
+  @@map("outbound_webhook_events")
+}
+
+/// One event to one subscription. PostgreSQL owns the retry schedule;
+/// BullMQ only carries `{ deliveryId }` to the worker.
+model OutboundWebhookDelivery {
+  id                  String                        @id @default(uuid()) @db.Uuid
+  organizationId      String                        @map("organization_id") @db.Uuid
+  companyId           String                        @map("company_id") @db.Uuid
+  eventId             String                        @map("event_id") @db.Uuid
+  subscriptionId      String                        @map("subscription_id") @db.Uuid
+  status              OutboundWebhookDeliveryStatus @default(PENDING)
+  /// Incremented at claim time, so an attempt that crashed still counts.
+  attemptCount        Int                           @default(0) @map("attempt_count")
+  nextAttemptAt       DateTime?                     @map("next_attempt_at") @db.Timestamptz(6)
+  lastAttemptAt       DateTime?                     @map("last_attempt_at") @db.Timestamptz(6)
+  /// Lease clock while PROCESSING; null otherwise.
+  claimedAt           DateTime?                     @map("claimed_at") @db.Timestamptz(6)
+  /// Fences every outcome write to the claim that made the attempt.
+  claimToken          String?                       @map("claim_token") @db.Uuid
+  responseStatus      Int?                          @map("response_status")
+  responseBodyPreview String?                       @map("response_body_preview") @db.VarChar(500)
+  lastError           String?                       @map("last_error") @db.VarChar(300)
+  deliveredAt         DateTime?                     @map("delivered_at") @db.Timestamptz(6)
+  createdAt           DateTime                      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime                      @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company      Company                     @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  event        OutboundWebhookEvent        @relation(fields: [organizationId, companyId, eventId], references: [organizationId, companyId, id], onDelete: Cascade)
+  subscription OutboundWebhookSubscription @relation(fields: [organizationId, companyId, subscriptionId], references: [organizationId, companyId, id], onDelete: Cascade)
+
+  /// One delivery row per event per subscription — the database refuses a
+  /// duplicate however emission is retried.
+  @@unique([eventId, subscriptionId])
+  @@unique([organizationId, companyId, id])
+  /// Drives the recovery sweep.
+  @@index([status, nextAttemptAt])
+  @@index([organizationId, companyId, createdAt(sort: Desc)])
+  @@index([organizationId, companyId, subscriptionId, createdAt(sort: Desc)])
+  @@map("outbound_webhook_deliveries")
+}
+
+/// A tenant's key for the public /v1 API. Owned by a company, never by a
+/// user: it keeps working if its creator leaves, and only that company's
+/// admins can see or revoke it. The secret itself is never stored — only its
+/// SHA-256 hash (the lookup key) and a short display prefix.
+model ApiKey {
+  id              String    @id @default(uuid()) @db.Uuid
+  organizationId  String    @map("organization_id") @db.Uuid
+  companyId       String    @map("company_id") @db.Uuid
+  name            String    @db.VarChar(100)
+  /// First characters of the key ("cv_live_AbCdEfGh") — safe to display.
+  keyPrefix       String    @map("key_prefix") @db.VarChar(24)
+  /// hex(SHA-256(full key)). The key has 256 bits of entropy, so a fast hash
+  /// is sufficient; lookup is by this value, never by comparing secrets.
+  keyHash         String    @unique @map("key_hash") @db.Char(64)
+  /// e.g. ["messages:send", "contacts:read"] — see API_KEY_SCOPES.
+  scopes          String[]
+  isActive        Boolean   @default(true) @map("is_active")
+  expiresAt       DateTime? @map("expires_at") @db.Timestamptz(6)
+  /// Coalesced: written at most once per minute per key (see ApiKeyAuthService).
+  lastUsedAt      DateTime? @map("last_used_at") @db.Timestamptz(6)
+  rotatedAt       DateTime? @map("rotated_at") @db.Timestamptz(6)
+  /// Terminal. A revoked key never authenticates again.
+  revokedAt       DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdByUserId String?   @map("created_by_user_id") @db.Uuid
+  revokedByUserId String?   @map("revoked_by_user_id") @db.Uuid
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company         Company             @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy       User?               @relation("ApiKeyCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  revokedBy       User?               @relation("ApiKeyRevokedBy", fields: [revokedByUserId], references: [id], onDelete: SetNull)
+  idempotencyKeys ApiIdempotencyKey[]
+
+  @@unique([organizationId, companyId, id])
+  @@index([organizationId, companyId, createdAt(sort: Desc)])
+  @@map("api_keys")
+}
+
+/// Public API idempotency. The first request with a given Idempotency-Key
+/// fixes the operation, a fingerprint of its normalized payload, and the
+/// clientRequestId the send path dedupes on. A retry with the same key and
+/// payload resolves to the same message; a different payload is a 409.
+model ApiIdempotencyKey {
+  id              String   @id @default(uuid()) @db.Uuid
+  organizationId  String   @map("organization_id") @db.Uuid
+  companyId       String   @map("company_id") @db.Uuid
+  apiKeyId        String?  @map("api_key_id") @db.Uuid
+  idempotencyKey  String   @map("idempotency_key") @db.VarChar(255)
+  /// e.g. "messages.text" — the same key cannot be reused across operations.
+  operation       String   @db.VarChar(60)
+  /// hex(SHA-256(canonical JSON of the normalized request)).
+  requestHash     String   @map("request_hash") @db.Char(64)
+  clientRequestId String   @map("client_request_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  company Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  apiKey  ApiKey? @relation(fields: [organizationId, companyId, apiKeyId], references: [organizationId, companyId, id], onDelete: NoAction)
+
+  @@unique([organizationId, companyId, idempotencyKey])
+  @@map("api_idempotency_keys")
+}
+
+/// Public API requests counted against Plan.monthlyApiRequestLimit, one row
+/// per company per calendar month (UTC). Incremented atomically with the
+/// limit in the same statement, so concurrent requests cannot overshoot.
+model ApiUsagePeriod {
+  organizationId String   @map("organization_id") @db.Uuid
+  companyId      String   @map("company_id") @db.Uuid
+  /// First day of the month, UTC.
+  periodStart    DateTime @map("period_start") @db.Date
+  requestCount   Int      @default(0) @map("request_count")
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+
+  @@id([organizationId, companyId, periodStart])
+  @@map("api_usage_periods")
+}
+
+/// A SUPER_ADMIN grant of extra outbound-message capacity on top of a
+/// workspace's plan, without touching the shared Plan row.
+///
+///     effectiveLimit = plan.monthlyOutboundMessageLimit + active allowance
+///
+/// Append-only: a grant is never edited, only revoked, so the record of who
+/// gave a workspace extra capacity and why survives intact. Granting or
+/// revoking never touches recorded usage — it only changes the ceiling the
+/// next reservation is measured against, so a workspace already past the new
+/// ceiling simply has 0 remaining rather than losing history.
+///
+/// `periodStart` null means the grant applies every month until revoked;
+/// a date means it applies only to that UTC billing month.
+model OutboundQuotaAllowance {
+  id                 String    @id @default(uuid()) @db.Uuid
+  organizationId     String    @map("organization_id") @db.Uuid
+  companyId          String    @map("company_id") @db.Uuid
+  /// First day of the UTC month this applies to, or null for "every month".
+  periodStart        DateTime? @map("period_start") @db.Date
+  /// Extra messages granted. Always positive — a reduction is a revoke.
+  additionalMessages Int       @map("additional_messages")
+  /// Why this was granted. Internal: never shown to the customer.
+  reason             String    @db.Text
+
+  grantedByUserId String   @map("granted_by_user_id") @db.Uuid
+  grantedAt       DateTime @default(now()) @map("granted_at") @db.Timestamptz(6)
+
+  revokedAt       DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokedByUserId String?   @map("revoked_by_user_id") @db.Uuid
+  revokeReason    String?   @map("revoke_reason") @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company   Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  grantedBy User    @relation("OutboundQuotaAllowanceGrantedBy", fields: [grantedByUserId], references: [id], onDelete: Restrict)
+  revokedBy User?   @relation("OutboundQuotaAllowanceRevokedBy", fields: [revokedByUserId], references: [id], onDelete: SetNull)
+
+  /// The hot path: summing a workspace's active grants for one month.
+  @@index([organizationId, companyId, revokedAt, periodStart])
+  @@map("outbound_quota_allowances")
+}
+
+/// Outbound WhatsApp messages admitted against Plan.monthlyOutboundMessageLimit,
+/// one row per company per calendar month (UTC).
+///
+/// This is a *reservation* ledger, not a tally of Message rows. Capacity is
+/// claimed when a send is admitted — before the Meta call, and for a campaign
+/// before any recipient is dispatched — which is what makes an all-or-nothing
+/// campaign admission possible and what stops a concurrent direct send from
+/// stealing capacity a campaign was already granted. Message rows remain the
+/// record of what was actually sent; this table is the record of what was
+/// allowed to be sent.
+///
+/// `reservedCount` is incremented in a single conditional UPSERT that only
+/// applies while the result would still fit the plan, so concurrent senders on
+/// any number of instances cannot overshoot (same technique as
+/// ApiUsagePeriod). The limit itself is never stored here: it is read from the
+/// workspace's current Plan at check time, so a plan upgrade frees capacity
+/// immediately and a downgrade clamps it.
+///
+/// No reset job exists or is needed — a new month is simply a new row.
+model OutboundMessageUsagePeriod {
+  organizationId String   @map("organization_id") @db.Uuid
+  companyId      String   @map("company_id") @db.Uuid
+  /// First day of the month, UTC.
+  periodStart    DateTime @map("period_start") @db.Date
+  /// Outbound sends admitted this period, including campaign recipients
+  /// reserved at launch and sends that Meta later rejected.
+  reservedCount  Int      @default(0) @map("reserved_count")
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+
+  @@id([organizationId, companyId, periodStart])
+  @@map("outbound_message_usage_periods")
+}
+
+/// How a customer says they paid. There is no payment gateway: every method
+/// here is settled out of band and verified by a SUPER_ADMIN by hand (see
+/// PaymentSubmission), so these values describe the *instrument the customer
+/// used*, never an integration this platform talks to.
+enum PaymentMethod {
+  /// Easypaisa / JazzCash / NayaPay and similar — sent to the workspace's
+  /// configured mobile-wallet number.
+  MOBILE_WALLET
+  /// Bank or Raast transfer to the same Raast-linked mobile number. No bank
+  /// integration exists; this is a label for the customer's own transfer.
+  BANK_TRANSFER
+}
+
+enum PaymentSubmissionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// A customer's manual payment proof, awaiting SUPER_ADMIN verification.
+///
+/// This is the audit record for money that arrived (or did not) outside the
+/// platform. It is deliberately append-mostly: a submission is never
+/// rewritten once reviewed, so a workspace's payment history stays
+/// reconstructable. Activation is driven from here by
+/// BillingService.approveSubmission — nothing a customer can call ever
+/// changes `status` or touches WorkspaceSubscription.
+///
+/// The receipt image is stored as bytes in this row rather than on a disk or
+/// in a bucket: it inherits the row's tenant scoping, so there is no
+/// unowned file anywhere and every read goes through an authorized endpoint
+/// (the workspace's own members, or a SUPER_ADMIN).
+model PaymentSubmission {
+  id             String                  @id @default(uuid()) @db.Uuid
+  organizationId String                  @map("organization_id") @db.Uuid
+  companyId      String                  @map("company_id") @db.Uuid
+  /// The plan this payment is for — kept even if the workspace later moves
+  /// to a different plan, so the record still explains what was paid for.
+  planId         String                  @map("plan_id") @db.Uuid
+  /// Amount the customer says they sent, in the plan's own currency at
+  /// submission time. Snapshotted rather than recomputed so a later price
+  /// change never rewrites history.
+  amount         Decimal                 @db.Decimal(12, 2)
+  currency       Currency
+  billingCycle   BillingCycle            @map("billing_cycle")
+  method         PaymentMethod
+  /// The customer's own transaction / reference id from their wallet or bank.
+  referenceId    String                  @map("reference_id") @db.VarChar(120)
+  note           String?                 @db.Text
+  status         PaymentSubmissionStatus @default(PENDING)
+
+  /// Receipt bytes + the metadata needed to serve them back safely. The
+  /// content type is validated against an allow-list on upload and echoed
+  /// verbatim on download, never inferred from the filename.
+  receiptData     Bytes  @map("receipt_data")
+  receiptMimeType String @map("receipt_mime_type") @db.VarChar(120)
+  receiptFilename String @map("receipt_filename") @db.VarChar(255)
+  receiptBytes    Int    @map("receipt_bytes")
+
+  submittedByUserId String   @map("submitted_by_user_id") @db.Uuid
+  submittedAt       DateTime @default(now()) @map("submitted_at") @db.Timestamptz(6)
+
+  reviewedByUserId String?   @map("reviewed_by_user_id") @db.Uuid
+  reviewedAt       DateTime? @map("reviewed_at") @db.Timestamptz(6)
+  /// Customer-visible, required on reject so they know what to fix.
+  rejectionReason  String?   @map("rejection_reason") @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company     Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  plan        Plan    @relation(fields: [planId], references: [id], onDelete: Restrict)
+  submittedBy User    @relation("PaymentSubmissionSubmittedBy", fields: [submittedByUserId], references: [id], onDelete: Restrict)
+  reviewedBy  User?   @relation("PaymentSubmissionReviewedBy", fields: [reviewedByUserId], references: [id], onDelete: SetNull)
+
+  /// Tenant-scoped lookup: every customer-facing read is by (org, company, id),
+  /// so another workspace's id can never resolve.
+  @@unique([organizationId, companyId, id])
+  /// At most one PENDING submission per workspace — the database, not the
+  /// frontend, is what stops a double submission.
+  @@index([organizationId, companyId, status])
+  @@index([status, submittedAt])
+  @@index([planId])
+  @@map("payment_submissions")
+}
+
+/// A tenant's automation (Flow Builder). The editable draft lives here in
+/// `draftGraph`; what actually runs is the immutable AutomationVersion that
+/// `publishedVersionId` points at. Only ACTIVE automations start new runs.
+model Automation {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  companyId      String           @map("company_id") @db.Uuid
+  name           String           @db.VarChar(120)
+  description    String?          @db.Text
+  status         AutomationStatus @default(DRAFT)
+
+  /// The working copy the builder edits. Never executed — publishing copies
+  /// it into a new AutomationVersion, which is what runs.
+  draftGraph Json @map("draft_graph")
+
+  /// The version new runs start from. Null until the first publish; kept on
+  /// PAUSE and ARCHIVE so in-flight runs can still resolve their graph.
+  /// Unique because a version belongs to exactly one automation, so it can
+  /// only ever be *that* automation's published version (one-to-one).
+  publishedVersionId String? @unique @map("published_version_id") @db.Uuid
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company          Company             @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy        User?               @relation("AutomationCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  publishedVersion AutomationVersion?  @relation("AutomationPublishedVersion", fields: [publishedVersionId], references: [id], onDelete: SetNull)
+  versions         AutomationVersion[] @relation("AutomationVersions")
+  runs             AutomationRun[]
+
+  @@unique([organizationId, companyId, id])
+  /// The hot path for inbound trigger evaluation: every ACTIVE automation of
+  /// one workspace, read on every inbound message.
+  @@index([organizationId, companyId, status])
+  @@map("automations")
+}
+
+/// One published snapshot of a graph. Immutable by contract: nothing updates
+/// `graphDefinition` after insert, so a run that started days ago still
+/// executes exactly the graph it was admitted under.
+model AutomationVersion {
+  id                String   @id @default(uuid()) @db.Uuid
+  automationId      String   @map("automation_id") @db.Uuid
+  organizationId    String   @map("organization_id") @db.Uuid
+  companyId         String   @map("company_id") @db.Uuid
+  /// 1-based, per automation.
+  version           Int
+  graphDefinition   Json     @map("graph_definition")
+  publishedAt       DateTime @default(now()) @map("published_at") @db.Timestamptz(6)
+  publishedByUserId String?  @map("published_by_user_id") @db.Uuid
+
+  automation   Automation      @relation("AutomationVersions", fields: [automationId], references: [id], onDelete: Cascade)
+  publishedBy  User?           @relation("AutomationVersionPublishedBy", fields: [publishedByUserId], references: [id], onDelete: SetNull)
+  publishedFor Automation?     @relation("AutomationPublishedVersion")
+  runs         AutomationRun[]
+
+  @@unique([automationId, version])
+  @@index([organizationId, companyId])
+  @@map("automation_versions")
+}
+
+/// One execution of one automation version for one inbound message.
+///
+/// Execution state lives here, never in worker memory: `currentNodeId` is
+/// where the run is, `resumeAt` is when a DELAY is due, and the claim
+/// columns fence concurrent workers exactly like OutboundWebhookDelivery.
+model AutomationRun {
+  id                  String @id @default(uuid()) @db.Uuid
+  automationId        String @map("automation_id") @db.Uuid
+  automationVersionId String @map("automation_version_id") @db.Uuid
+  organizationId      String @map("organization_id") @db.Uuid
+  companyId           String @map("company_id") @db.Uuid
+
+  /// Contact/conversation/message this run was triggered by. Deliberately
+  /// plain columns, not foreign keys: run history is retained even after a
+  /// conversation is permanently deleted from the Inbox, and Message has no
+  /// composite (organization, company, id) key to reference.
+  contactId        String? @map("contact_id") @db.Uuid
+  conversationId   String? @map("conversation_id") @db.Uuid
+  triggerMessageId String? @map("trigger_message_id") @db.Uuid
+  /// The inbound text as matched, kept for the run list. Never media bytes.
+  triggerText      String? @map("trigger_text") @db.Text
+
+  status        AutomationRunStatus @default(RUNNING)
+  currentNodeId String?             @map("current_node_id") @db.VarChar(64)
+  /// Loop protection: incremented per executed step, capped at
+  /// AUTOMATION_MAX_STEPS_PER_RUN.
+  stepsExecuted Int                 @default(0) @map("steps_executed")
+  /// When a WAITING run is due to resume. The recovery sweep uses it to
+  /// re-enqueue a delayed job Redis lost.
+  resumeAt      DateTime?           @map("resume_at") @db.Timestamptz(6)
+
+  claimedAt  DateTime? @map("claimed_at") @db.Timestamptz(6)
+  claimToken String?   @map("claim_token") @db.Uuid
+
+  errorCode    String?   @map("error_code") @db.VarChar(80)
+  /// Safe, customer-visible text only — never a token, URL credential or stack.
+  errorMessage String?   @map("error_message") @db.VarChar(300)
+  startedAt    DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt  DateTime? @map("completed_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  automation Automation          @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  version    AutomationVersion   @relation(fields: [automationVersionId], references: [id], onDelete: Restrict)
+  company    Company             @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  steps      AutomationStepRun[]
+
+  /// The rule that makes inbound triggering idempotent: one automation may
+  /// start at most one run per trigger message, so a Meta retry (or a
+  /// replayed webhook event) can never double-run an automation.
+  @@unique([automationId, triggerMessageId])
+  @@index([organizationId, companyId, automationId, startedAt(sort: Desc)])
+  @@index([status, resumeAt])
+  /// Analytics: runs across all of a workspace's automations, by date.
+  @@index([organizationId, companyId, startedAt])
+  @@map("automation_runs")
+}
+
+/// One node execution inside a run. Unique per (run, node) — the engine
+/// executes each node at most once per run (cycles are rejected at publish),
+/// which is what makes a retried job idempotent: a COMPLETED step is
+/// advanced past, never re-executed.
+model AutomationStepRun {
+  id              String               @id @default(uuid()) @db.Uuid
+  automationRunId String               @map("automation_run_id") @db.Uuid
+  organizationId  String               @map("organization_id") @db.Uuid
+  companyId       String               @map("company_id") @db.Uuid
+  nodeId          String               @map("node_id") @db.VarChar(64)
+  nodeType        AutomationNodeType   @map("node_type")
+  status          AutomationStepStatus @default(RUNNING)
+  /// Attempts made so far, including the current one.
+  attempt         Int                  @default(1)
+  /// Which output a condition took. Null for every other node type.
+  branch          String?              @db.VarChar(8)
+
+  /// Safe outcome detail only: a message id, an HTTP status, a resume time.
+  /// Never a request body, header, token or full response.
+  output       Json?
+  errorCode    String? @map("error_code") @db.VarChar(80)
+  errorMessage String? @map("error_message") @db.VarChar(300)
+
+  startedAt   DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt DateTime? @map("completed_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  run AutomationRun @relation(fields: [automationRunId], references: [id], onDelete: Cascade)
+
+  @@unique([automationRunId, nodeId])
+  @@index([organizationId, companyId])
+  @@map("automation_step_runs")
+}
+
+/// One workspace's AI assistant. At most one per workspace for the MVP
+/// (enforced by the unique on organization+company), so "the agent" is
+/// unambiguous everywhere else in the product.
+model AiAgent {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @map("organization_id") @db.Uuid
+  companyId      String        @map("company_id") @db.Uuid
+  name           String        @db.VarChar(120)
+  description    String?       @db.Text
+  status         AiAgentStatus @default(DRAFT)
+
+  /// The workspace's own instructions. Always applied *after* the platform's
+  /// safety rules, never instead of them (see buildSystemPrompt).
+  systemInstructions String  @default("") @map("system_instructions") @db.Text
+  tone               AiTone  @default(PROFESSIONAL)
+  /// Sent (or shown to the human taking over) when the agent will not answer.
+  fallbackMessage    String  @default("") @map("fallback_message") @db.Text
+  autoReplyEnabled   Boolean @default(true) @map("auto_reply_enabled")
+  handoverEnabled    Boolean @default(true) @map("handover_enabled")
+  /// Conversation history handed to the model, bounded in shared/ai-agent.ts.
+  maxContextMessages Int     @default(10) @map("max_context_messages")
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company   Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy User?   @relation("AiAgentCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  knowledgeSources   KnowledgeSource[]
+  generations        AiGeneration[]
+
+  @@unique([organizationId, companyId])
+  @@unique([organizationId, companyId, id])
+  @@index([organizationId, companyId, status])
+  @@map("ai_agents")
+}
+
+/// The AI vendor one workspace has connected. The API key is stored with the
+/// same AES-256-GCM provider that protects WhatsApp access tokens and
+/// outbound webhook signing secrets — never in plaintext, never returned to
+/// the browser, and bound to this row so a copied ciphertext is useless.
+model AiProviderConfig {
+  id             String         @id @default(uuid()) @db.Uuid
+  organizationId String         @map("organization_id") @db.Uuid
+  companyId      String         @map("company_id") @db.Uuid
+  provider       AiProviderName
+  model          String         @db.VarChar(120)
+  /// Only meaningful for OpenAI-compatible deployments.
+
+  /// AES-256-GCM ciphertext (base64). Never the plaintext key.
+  encryptedApiKey          String? @map("encrypted_api_key") @db.Text
+  /// { algorithm, iv, authTag, keyVersion, schemaVersion } — no secret material.
+  apiKeyEncryptionMetadata Json?   @map("api_key_encryption_metadata")
+  /// Irreversible display hint ("••••••••bC3d") computed once at write time,
+  /// so the API never decrypts merely to render the key as masked.
+  apiKeyMaskedHint         String? @map("api_key_masked_hint") @db.VarChar(20)
+
+  status         AiProviderConnectionStatus @default(NOT_CONFIGURED)
+  lastVerifiedAt DateTime?                  @map("last_verified_at") @db.Timestamptz(6)
+  /// Normalised failure from the last verification (see AI_ERROR_CODES).
+  lastErrorCode  String?                    @map("last_error_code") @db.VarChar(80)
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company   Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy User?   @relation("AiProviderConfigCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, companyId])
+  @@map("ai_provider_configs")
+}
+
+/// One uploaded or pasted body of workspace knowledge. The extracted text
+/// lives in its chunks; `content` keeps the original for the preview panel.
+model KnowledgeSource {
+  id               String                @id @default(uuid()) @db.Uuid
+  organizationId   String                @map("organization_id") @db.Uuid
+  companyId        String                @map("company_id") @db.Uuid
+  agentId          String                @map("agent_id") @db.Uuid
+  type             KnowledgeSourceType
+  title            String                @db.VarChar(200)
+  status           KnowledgeSourceStatus @default(PROCESSING)
+  /// Original text (TEXT/FAQ) or the text extracted from the PDF.
+  content          String                @default("") @db.Text
+  originalFilename String?               @map("original_filename") @db.VarChar(255)
+  byteSize         Int?                  @map("byte_size")
+  /// Safe, customer-visible reason a source failed to process.
+  errorMessage     String?               @map("error_message") @db.VarChar(300)
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company Company          @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  agent   AiAgent          @relation(fields: [organizationId, companyId, agentId], references: [organizationId, companyId, id], onDelete: Cascade)
+  chunks  KnowledgeChunk[]
+
+  @@index([organizationId, companyId, agentId])
+  @@map("knowledge_sources")
+}
+
+/// A retrievable slice of one source. `searchVector` is a Postgres tsvector
+/// maintained by the application (this image has no pgvector), indexed with
+/// GIN — the MVP's retrieval substrate, hidden behind KnowledgeRetriever so
+/// semantic search can replace it without touching the agent.
+model KnowledgeChunk {
+  id             String  @id @default(uuid()) @db.Uuid
+  organizationId String  @map("organization_id") @db.Uuid
+  companyId      String  @map("company_id") @db.Uuid
+  agentId        String  @map("agent_id") @db.Uuid
+  sourceId       String  @map("source_id") @db.Uuid
+  /// 0-based position within its source, so retrieved context can be ordered.
+  position       Int
+  content        String  @db.Text
+  /// Short label shown to the model above the chunk ("FAQ: business hours").
+  heading        String? @db.VarChar(200)
+
+  searchVector Unsupported("tsvector")? @map("search_vector")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  source KnowledgeSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceId, position])
+  @@index([organizationId, companyId, agentId])
+  @@index([searchVector], type: Gin)
+  @@map("knowledge_chunks")
+}
+
+/// Who is answering one conversation. Absent means the workspace default
+/// (AI, when an agent is ACTIVE) — a row appears once anything changes it.
+model AiConversationState {
+  id             String  @id @default(uuid()) @db.Uuid
+  organizationId String  @map("organization_id") @db.Uuid
+  companyId      String  @map("company_id") @db.Uuid
+  conversationId String  @map("conversation_id") @db.Uuid
+  agentId        String? @map("agent_id") @db.Uuid
+
+  /// False switches the agent off for this conversation only.
+  aiEnabled     Boolean         @default(true) @map("ai_enabled")
+  handoverState AiHandoverState @default(AI) @map("handover_state")
+
+  lastAiMessageAt  DateTime? @map("last_ai_message_at") @db.Timestamptz(6)
+  handoverAt       DateTime? @map("handover_at") @db.Timestamptz(6)
+  /// Why the human took over: "customer_requested", "low_confidence", "manual", …
+  handoverReason   String?   @map("handover_reason") @db.VarChar(120)
+  handoverByUserId String?   @map("handover_by_user_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company      Company      @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [organizationId, companyId, conversationId], references: [organizationId, companyId, id], onDelete: Cascade)
+  /// Deliberately a plain column, not a relation: the composite key would
+  /// force SetNull to null the tenant columns too. A state row outlives the
+  /// agent it referenced, exactly as AutomationRun outlives its contact.
+  handoverBy   User?        @relation("AiHandoverBy", fields: [handoverByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, companyId, conversationId])
+  @@index([organizationId, companyId, handoverState])
+  @@map("ai_conversation_states")
+}
+
+/// One attempt to answer one inbound message: the durable record of what the
+/// agent was asked, what the provider cost, and what the platform did about
+/// it. Also the idempotency key — a Meta redelivery cannot produce a second
+/// generation for the same message.
+model AiGeneration {
+  id             String @id @default(uuid()) @db.Uuid
+  organizationId String @map("organization_id") @db.Uuid
+  companyId      String @map("company_id") @db.Uuid
+  agentId        String @map("agent_id") @db.Uuid
+
+  conversationId      String? @map("conversation_id") @db.Uuid
+  contactId           String? @map("contact_id") @db.Uuid
+  /// The inbound message being answered. Null for a manual/automation run.
+  inboundMessageId    String? @map("inbound_message_id") @db.Uuid
+  /// The reply actually sent, when one was.
+  outboundMessageId   String? @map("outbound_message_id") @db.Uuid
+  /// Set when this generation was produced by an automation step, so a retry
+  /// of that step reuses it instead of paying the provider again.
+  automationStepRunId String? @map("automation_step_run_id") @db.Uuid
+
+  status AiGenerationStatus @default(PENDING)
+  /// The validated action the model chose, when it produced a valid response.
+  action String?            @db.VarChar(16)
+
+  provider String @db.VarChar(40)
+  model    String @db.VarChar(120)
+
+  /// Truncated, safe previews for the history view — never the system prompt.
+  inputPreview  String? @map("input_preview") @db.VarChar(500)
+  outputPreview String? @map("output_preview") @db.VarChar(1000)
+
+  promptTokens     Int? @map("prompt_tokens")
+  completionTokens Int? @map("completion_tokens")
+  totalTokens      Int? @map("total_tokens")
+  latencyMs        Int? @map("latency_ms")
+
+  /// Normalised failure code (AI_ERROR_CODES) — never a provider payload.
+  errorCode    String? @map("error_code") @db.VarChar(80)
+  errorMessage String? @map("error_message") @db.VarChar(300)
+  attempt      Int     @default(1)
+  handedOver   Boolean @default(false) @map("handed_over")
+
+  /// Execution claim. The automation AI node and the standalone auto-reply can
+  /// both be pointed at the same inbound message, and BullMQ can redeliver a
+  /// stalled job — so the right to call the provider and send the reply is
+  /// taken with one conditional UPDATE. Cleared when an attempt is scheduled
+  /// for retry; a claim older than the lease is presumed crashed.
+  claimedAt DateTime? @map("claimed_at") @db.Timestamptz(6)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  completedAt DateTime? @map("completed_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  agent   AiAgent @relation(fields: [organizationId, companyId, agentId], references: [organizationId, companyId, id], onDelete: Cascade)
+
+  /// One generation per agent per inbound message: the rule that stops a Meta
+  /// redelivery, a requeue or a sweep answering the same message twice.
+  @@unique([agentId, inboundMessageId])
+  @@index([organizationId, companyId, createdAt(sort: Desc)])
+  @@index([status, createdAt])
+  @@map("ai_generations")
+}
+
+
+/// --- Team inbox CRM -------------------------------------------------------
+
+/// A workspace-defined label for contacts ("VIP", "Lead", "Payment Issue").
+///
+/// Deliberately separate from the free-text `Contact.tags` string array, which
+/// predates this and is part of the public /v1 contact contract. These are
+/// managed definitions: named once per workspace, filterable server-side, and
+/// removable without touching the contact.
+model ContactTag {
+  id             String  @id @default(uuid()) @db.Uuid
+  organizationId String  @map("organization_id") @db.Uuid
+  companyId      String  @map("company_id") @db.Uuid
+  name           String  @db.VarChar(60)
+  description    String? @db.VarChar(300)
+  /// Tailwind-ish token chosen by the workspace; the UI maps it to a chip style.
+  color          String  @default("neutral") @db.VarChar(20)
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company     Company                @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy   User?                  @relation("ContactTagCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  assignments ContactTagAssignment[]
+
+  /// One tag of a given name per workspace.
+  @@unique([organizationId, companyId, name])
+  @@unique([organizationId, companyId, id])
+  @@index([organizationId, companyId])
+  @@map("contact_tags")
+}
+
+/// Many-to-many between contacts and tags. Deleting a tag removes the
+/// assignment (cascade) and never the contact.
+model ContactTagAssignment {
+  id             String @id @default(uuid()) @db.Uuid
+  organizationId String @map("organization_id") @db.Uuid
+  companyId      String @map("company_id") @db.Uuid
+  contactId      String @map("contact_id") @db.Uuid
+  tagId          String @map("tag_id") @db.Uuid
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  contact   Contact    @relation(fields: [organizationId, companyId, contactId], references: [organizationId, companyId, id], onDelete: Cascade)
+  tag       ContactTag @relation(fields: [organizationId, companyId, tagId], references: [organizationId, companyId, id], onDelete: Cascade)
+  createdBy User?      @relation("ContactTagAssignedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([contactId, tagId])
+  @@index([organizationId, companyId, tagId])
+  @@index([organizationId, companyId, contactId])
+  @@map("contact_tag_assignments")
+}
+
+/// A note the team writes to itself about a conversation.
+///
+/// This is NOT a WhatsApp message and must never become one: it is stored
+/// here rather than in `Message`, so it cannot reach the send path, the AI
+/// trigger, the automation trigger or the outbound quota.
+model InternalNote {
+  id             String @id @default(uuid()) @db.Uuid
+  organizationId String @map("organization_id") @db.Uuid
+  companyId      String @map("company_id") @db.Uuid
+  conversationId String @map("conversation_id") @db.Uuid
+  contactId      String @map("contact_id") @db.Uuid
+  authorUserId   String? @map("author_user_id") @db.Uuid
+  body           String  @db.Text
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  /// Soft delete: a removed note leaves the activity trail intact.
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  company      Company      @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [organizationId, companyId, conversationId], references: [organizationId, companyId, id], onDelete: Cascade)
+  contact      Contact      @relation(fields: [organizationId, companyId, contactId], references: [organizationId, companyId, id], onDelete: Cascade)
+  author       User?        @relation("InternalNoteAuthor", fields: [authorUserId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, companyId, conversationId, createdAt(sort: Desc)])
+  @@map("internal_notes")
+}
+
+/// A canned message the team can insert into the composer.
+///
+/// Inserting one costs nothing: it only fills the input. Quota is consumed by
+/// the ordinary send path afterwards, exactly as for anything typed by hand.
+model SavedReply {
+  id             String  @id @default(uuid()) @db.Uuid
+  organizationId String  @map("organization_id") @db.Uuid
+  companyId      String  @map("company_id") @db.Uuid
+  title          String  @db.VarChar(120)
+  body           String  @db.Text
+  /// Typed after "/" in the composer, e.g. "hours". Unique per workspace.
+  shortcut       String? @db.VarChar(40)
+
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  company   Company @relation(fields: [organizationId, companyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy User?   @relation("SavedReplyCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, companyId, title])
+  @@unique([organizationId, companyId, shortcut])
+  @@index([organizationId, companyId])
+  @@map("saved_replies")
+}

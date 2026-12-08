@@ -1,0 +1,180 @@
+name: cloudvision-whatsapp-platform
+
+# Container-internal Postgres/Redis URLs are always built from the
+# `postgres`/`redis` Compose service hostnames, never from the host's own
+# DATABASE_URL/REDIS_URL (which point at `localhost` for host-run dev/test
+# tooling and would not resolve inside a container's network namespace).
+x-database-url: &database-url postgresql://${POSTGRES_USER:?set POSTGRES_USER}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB}?schema=public
+
+x-app-environment: &app-environment
+  NODE_ENV: ${NODE_ENV:-development}
+  DATABASE_URL: *database-url
+  DIRECT_DATABASE_URL: *database-url
+  REDIS_URL: redis://redis:6379
+  WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3100}
+  # Public origin for campaign email-tracking/unsubscribe links — must be a
+  # real internet-reachable HTTPS URL in production.
+  PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:4100}
+  SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-cv_session}
+  SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-168}
+  CREDENTIAL_ENCRYPTION_PROVIDER: ${CREDENTIAL_ENCRYPTION_PROVIDER:-development}
+  CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?set CREDENTIAL_ENCRYPTION_KEY}
+  # manual (default, supported in production — see apps/api/src/email/) | smtp (not yet implemented).
+  EMAIL_VERIFICATION_MODE: ${EMAIL_VERIFICATION_MODE:-manual}
+  API_PORT: 4100
+  REVIEWER_EMAIL: ${REVIEWER_EMAIL:-reviewer@example.com}
+  REVIEWER_PASSWORD: ${REVIEWER_PASSWORD:-Reviewer-Local-Password-1!}
+  REVIEWER_ORGANIZATION_NAME: ${REVIEWER_ORGANIZATION_NAME:-Meta App Review Workspace}
+  REVIEWER_COMPANY_NAME: ${REVIEWER_COMPANY_NAME:-Meta App Review Company}
+  # Optional — Connect with Meta reports itself unavailable when unset.
+  META_APP_ID: ${META_APP_ID:-}
+  META_APP_SECRET: ${META_APP_SECRET:-}
+  META_CONFIG_ID: ${META_CONFIG_ID:-}
+  META_GRAPH_API_VERSION: ${META_GRAPH_API_VERSION:-v21.0}
+  # Optional — absent means the webhook GET handshake always fails closed.
+  META_WEBHOOK_VERIFY_TOKEN: ${META_WEBHOOK_VERIFY_TOKEN:-}
+  # Optional — absent means the Meta-hosted Embedded Signup link fails
+  # closed with a clear error instead of the JS-SDK code-exchange flow,
+  # which is unaffected.
+  META_SYSTEM_USER_ACCESS_TOKEN: ${META_SYSTEM_USER_ACCESS_TOKEN:-}
+  # Shared bearer secret apps/worker sends when calling apps/api's internal
+  # campaign-tick endpoint — required (no default) in every environment.
+  INTERNAL_WORKER_SECRET: ${INTERNAL_WORKER_SECRET:?set INTERNAL_WORKER_SECRET}
+  # Local-only: set true to point an outbound webhook at a local n8n
+  # (http://host.docker.internal:5678/...). Rejected when NODE_ENV=production.
+  OUTBOUND_WEBHOOKS_ALLOW_PRIVATE_DESTINATIONS: ${OUTBOUND_WEBHOOKS_ALLOW_PRIVATE_DESTINATIONS:-false}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - cloudvision-postgres:/var/lib/postgresql/data
+    ports:
+      - '127.0.0.1:5432:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+    # Loopback-only — reachable from the host for local dev/test tooling
+    # (e.g. `npm run test`, `prisma migrate dev`), never from the network.
+
+  redis:
+    image: redis:8-alpine
+    command: ['redis-server', '--appendonly', 'yes']
+    volumes:
+      - cloudvision-redis:/data
+    ports:
+      - '127.0.0.1:6379:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    # Loopback-only — same rationale as postgres above.
+
+  migrate:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/migrate.Dockerfile
+    environment:
+      DATABASE_URL: *database-url
+      DIRECT_DATABASE_URL: *database-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/api.Dockerfile
+    environment:
+      <<: *app-environment
+      # Local-dev-only Meta Graph API delete mock — see
+      # apps/api/src/whatsapp/meta-graph-client.local-mock.ts. Rejected
+      # outright by env.ts whenever NODE_ENV=production; defaults to false
+      # so this compose file behaves exactly as before unless explicitly
+      # opted into (e.g. via .env) for local test-fixture verification.
+      META_GRAPH_MOCK: ${META_GRAPH_MOCK:-false}
+      # Manual-payment payee details shown on the Subscription page. Only
+      # apps/api reads these (billing/manual-payment.config.ts) — the web app
+      # receives them through /billing/overview, never from its own env, so
+      # they are set per-service here rather than on the shared anchor.
+      MANUAL_PAYMENT_NUMBER: ${MANUAL_PAYMENT_NUMBER:-00000000000}
+      # Deliberately no default: an empty value keeps the neutral "Payment
+      # account" label rather than inventing an account-holder name.
+      MANUAL_PAYMENT_NAME: ${MANUAL_PAYMENT_NAME:-}
+      MANUAL_PAYMENT_BANK_NAME: ${MANUAL_PAYMENT_BANK_NAME:-}
+      MANUAL_PAYMENT_ACCOUNT_NUMBER: ${MANUAL_PAYMENT_ACCOUNT_NUMBER:-}
+      MANUAL_PAYMENT_IBAN: ${MANUAL_PAYMENT_IBAN:-}
+    ports:
+      - '127.0.0.1:4100:4100'
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:4100/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/worker.Dockerfile
+    environment:
+      <<: *app-environment
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+      # Same target apps/web's BFF proxy reaches the API through.
+      API_INTERNAL_URL: http://api:4100
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    # No published port — internal job processor only.
+
+  web:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/web.Dockerfile
+      # Build-time only — Next.js inlines NEXT_PUBLIC_* vars into the client
+      # bundle when the image is built, not when the container starts, so
+      # these cannot live under `environment:` below. Reuses the same
+      # top-level META_APP_ID/META_CONFIG_ID/META_GRAPH_API_VERSION values
+      # apps/api validates server-side (see .env.example).
+      args:
+        NEXT_PUBLIC_META_APP_ID: ${NEXT_PUBLIC_META_APP_ID:-}
+        NEXT_PUBLIC_META_EMBEDDED_SIGNUP_CONFIG_ID: ${NEXT_PUBLIC_META_EMBEDDED_SIGNUP_CONFIG_ID:-}
+        NEXT_PUBLIC_META_GRAPH_API_VERSION: ${NEXT_PUBLIC_META_GRAPH_API_VERSION:-v21.0}
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      API_INTERNAL_URL: http://api:4100
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3100}
+    ports:
+      - '127.0.0.1:3100:3100'
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  cloudvision-postgres:
+  cloudvision-redis:
